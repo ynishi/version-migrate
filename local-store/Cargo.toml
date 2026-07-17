@@ -1,8 +1,8 @@
 [package]
 name = "local-store"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
-description = "Local storage primitives: platform-agnostic paths, ACID file/dir storage, atomic IO, format dispatch"
+description = "Local storage primitives: platform-agnostic paths, atomic file/dir storage, atomic IO, format dispatch"
 authors.workspace = true
 license.workspace = true
 repository.workspace = true

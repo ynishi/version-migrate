@@ -428,5 +428,4 @@ fn test_syntax_variations() {
     );
 
     // All variations compile successfully
-    assert!(true);
 }

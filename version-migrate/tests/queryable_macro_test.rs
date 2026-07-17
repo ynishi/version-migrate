@@ -17,7 +17,8 @@ struct UserEntity {
     name: String,
 }
 
-// Test without queryable (should not implement Queryable)
+// Test without queryable (should not implement Queryable) — compile-only check
+#[allow(dead_code)]
 #[derive(Serialize, Deserialize, Versioned)]
 #[versioned(version = "1.0.0")]
 struct NonQueryableEntity {

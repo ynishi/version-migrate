@@ -164,7 +164,6 @@ fn test_migrator_with_custom_keys() {
     );
 
     // Simple compilation test for now - the with_keys functionality can be tested separately
-    assert!(true);
 }
 
 #[test]
@@ -186,5 +185,4 @@ fn test_migrator_syntax_compilation() {
     );
 
     // If we get here, all patterns compiled successfully
-    assert!(true);
 }
