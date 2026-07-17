@@ -584,24 +584,25 @@ mod tests {
         let migrator = setup_migrator();
         let strategy = FileStorageStrategy::default();
 
-        // Create some fake old temp files
-        let fake_tmp1 = temp_dir.path().join(".cleanup_test.toml.tmp.99999");
-        let fake_tmp2 = temp_dir.path().join(".cleanup_test.toml.tmp.88888");
-        std::fs::write(&fake_tmp1, "old temp 1").unwrap();
-        std::fs::write(&fake_tmp2, "old temp 2").unwrap();
+        // Fresh temp files may belong to in-flight concurrent writers; the
+        // post-write cleanup only removes files older than
+        // local_store::atomic_io::TMP_CLEANUP_MIN_AGE.
+        let fake_tmp1 = temp_dir.path().join(".cleanup_test.toml.tmp.99999-0");
+        let fake_tmp2 = temp_dir.path().join(".cleanup_test.toml.tmp.88888-0");
+        std::fs::write(&fake_tmp1, "in-flight 1").unwrap();
+        std::fs::write(&fake_tmp2, "in-flight 2").unwrap();
 
         let mut storage = FileStorage::new(file_path.clone(), migrator, strategy).unwrap();
 
-        // Update and save - should cleanup old temp files
         let entities = vec![TestEntity {
             name: "cleanup".to_string(),
             count: 1,
         }];
         storage.update_and_save("test", entities).unwrap();
 
-        // Old temp files should be cleaned up
-        assert!(!fake_tmp1.exists());
-        assert!(!fake_tmp2.exists());
+        // Fresh temp files must be kept (in-flight protection).
+        assert!(fake_tmp1.exists());
+        assert!(fake_tmp2.exists());
     }
 
     #[test]

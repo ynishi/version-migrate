@@ -1,6 +1,6 @@
 //! Raw directory-based storage for one-file-per-entity persistence.
 //!
-//! Provides ACID-safe IO operations (atomic rename, fsync, retry) without any
+//! Provides atomic IO operations (atomic rename, fsync, retry) without any
 //! migration or versioning logic.  Schema evolution is the caller's responsibility.
 //!
 //! # Crux constraint compliance
@@ -32,7 +32,18 @@ pub use crate::storage::{AtomicWriteConfig, FormatStrategy};
 /// File-naming encoding strategy for entity IDs.
 ///
 /// Determines how entity IDs are encoded into filesystem-safe filenames.
+///
+/// Empty IDs are rejected by every strategy (they would produce a hidden
+/// dot-file invisible to `list_ids`).
+///
+/// # Case-insensitive filesystems
+///
+/// All strategies produce case-sensitive filenames. On case-insensitive
+/// filesystems (macOS / Windows defaults), two IDs that differ only in case
+/// (`Direct`), or whose encoded forms differ only in case (`Base64`), map to
+/// the same file and silently overwrite each other.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[non_exhaustive]
 pub enum FilenameEncoding {
     /// Use the ID directly as the filename.
     ///
@@ -166,7 +177,7 @@ impl DirStorageStrategy {
 // Sync DirStorage
 // ============================================================================
 
-/// Raw directory-based entity storage with ACID guarantees.
+/// Raw directory-based entity storage with atomic-write guarantees.
 ///
 /// Manages one file per entity and provides:
 ///
@@ -436,8 +447,17 @@ impl DirStorage {
     /// # Errors
     ///
     /// `StoreError::FilenameEncoding { id, reason }` when:
+    /// - `id` is empty (any mode).
     /// - `Direct` mode and `id` contains characters outside `[A-Za-z0-9\-_]`.
     fn encode_id(&self, id: &str) -> Result<String, StoreError> {
+        if id.is_empty() {
+            return Err(StoreError::FilenameEncoding {
+                id: String::new(),
+                reason: "empty ID is not allowed (it would produce a hidden dot-file \
+                     invisible to list_ids)"
+                    .to_string(),
+            });
+        }
         match self.strategy.filename_encoding {
             FilenameEncoding::Direct => {
                 if id
@@ -565,6 +585,8 @@ impl DirStorage {
         drop(tmp_file);
 
         atomic_io::atomic_rename(&tmp_path, path, self.strategy.atomic_write.retry_count)?;
+
+        atomic_io::sync_parent_dir(path)?;
 
         if self.strategy.atomic_write.cleanup_tmp_files {
             let _ = atomic_io::cleanup_temp_files(path);
@@ -978,6 +1000,8 @@ mod async_impl {
             )
             .await?;
 
+            atomic_io::async_io::sync_parent_dir(path).await?;
+
             if self.strategy.atomic_write.cleanup_tmp_files {
                 let _ = atomic_io::async_io::cleanup_temp_files(path).await;
             }
@@ -1145,19 +1169,28 @@ mod tests {
 
     // ---- T2: boundary / edge cases ---------------------------------------
 
-    /// T2-a: empty string id fails Direct encoding.
+    /// T2-a: empty string id is rejected by every encoding strategy.
     #[test]
-    fn test_direct_encoding_empty_id() {
+    fn test_empty_id_rejected() {
         let tmp = TempDir::new().unwrap();
-        let paths = make_paths(&tmp);
-        let storage =
-            DirStorage::new(paths, "items", DirStorageStrategy::default()).expect("new ok");
-        // Empty string passes the character check (vacuously true) — should succeed.
-        let result = storage.save_raw_string("x", "", "content");
-        // Empty id encodes to "." which is still a legal path component; behaviour
-        // is documented as Direct: all-alphanumeric constraint (empty vacuously ok).
-        // We just verify it does not panic.
-        let _ = result;
+        for encoding in [
+            FilenameEncoding::Direct,
+            FilenameEncoding::UrlEncode,
+            FilenameEncoding::Base64,
+        ] {
+            let paths = make_paths(&tmp);
+            let strategy = DirStorageStrategy::default().with_filename_encoding(encoding);
+            let storage = DirStorage::new(paths, "items", strategy).expect("new ok");
+            let err = storage
+                .save_raw_string("x", "", "content")
+                .expect_err("empty id must be rejected");
+            assert!(
+                matches!(err, StoreError::FilenameEncoding { .. }),
+                "expected FilenameEncoding error for {:?}, got: {:?}",
+                encoding,
+                err
+            );
+        }
     }
 
     /// T2-b: Direct encoding rejects an id with a slash.

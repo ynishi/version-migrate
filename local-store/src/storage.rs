@@ -1,6 +1,7 @@
-//! Raw file storage with ACID guarantees.
+//! Raw file storage with atomic-write guarantees.
 //!
-//! Provides atomic file operations, format dispatch, and file locking.
+//! Provides atomic file operations (temp file + fsync + rename + parent
+//! directory sync) and format dispatch.
 //! This module is intentionally free of any migration or versioning logic.
 
 use crate::atomic_io;
@@ -12,6 +13,9 @@ use std::io::Write as IoWrite;
 use std::path::{Path, PathBuf};
 
 /// File format strategy for storage operations.
+///
+/// Downstream code is expected to match exhaustively on this enum (format
+/// dispatch); adding a variant is a breaking change by design.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FormatStrategy {
     /// TOML format (recommended for human-editable configs)
@@ -39,6 +43,9 @@ impl Default for AtomicWriteConfig {
 }
 
 /// Behavior when loading a file that does not exist.
+///
+/// Downstream code is expected to match exhaustively on this enum; adding a
+/// variant is a breaking change by design.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LoadBehavior {
     /// Proceed normally with empty content if file is missing.
@@ -110,7 +117,7 @@ impl FileStorageStrategy {
     }
 }
 
-/// Raw file storage with ACID guarantees.
+/// Raw file storage with atomic-write guarantees.
 ///
 /// Holds only `path` and `strategy`; no migration or versioning state.
 /// Higher-level wrappers (e.g. `VersionedFileStorage`) own the migration logic
@@ -216,6 +223,8 @@ impl FileStorage {
             &self.path,
             self.strategy.atomic_write.retry_count,
         )?;
+
+        atomic_io::sync_parent_dir(&self.path)?;
 
         if self.strategy.atomic_write.cleanup_tmp_files {
             let _ = atomic_io::cleanup_temp_files(&self.path);
@@ -405,28 +414,31 @@ mod tests {
     // -----------------------------------------------------------------------
 
     #[test]
-    fn test_cleanup_removes_stale_tmp_files() {
+    fn test_cleanup_keeps_fresh_tmp_files() {
+        // Freshly created tmp files may belong to in-flight concurrent
+        // writers; the post-write cleanup only removes files older than
+        // TMP_CLEANUP_MIN_AGE (see atomic_io::cleanup_temp_files).
         let dir = TempDir::new().unwrap();
         let path = dir.path().join("cfg.toml");
 
-        let fake1 = dir.path().join(".cfg.toml.tmp.11111");
-        let fake2 = dir.path().join(".cfg.toml.tmp.22222");
-        fs::write(&fake1, "stale1").unwrap();
-        fs::write(&fake2, "stale2").unwrap();
+        let fake1 = dir.path().join(".cfg.toml.tmp.11111-0");
+        let fake2 = dir.path().join(".cfg.toml.tmp.22222-0");
+        fs::write(&fake1, "in-flight1").unwrap();
+        fs::write(&fake2, "in-flight2").unwrap();
 
         let strategy = FileStorageStrategy::default();
         let storage = FileStorage::new(path.clone(), strategy).unwrap();
         storage.write_string("cfg = true\n").unwrap();
 
-        assert!(!fake1.exists(), "stale tmp 1 should be removed");
-        assert!(!fake2.exists(), "stale tmp 2 should be removed");
+        assert!(fake1.exists(), "fresh tmp 1 must be kept");
+        assert!(fake2.exists(), "fresh tmp 2 must be kept");
     }
 
     #[test]
     fn test_no_cleanup_keeps_stale_tmp_files() {
         let dir = TempDir::new().unwrap();
         let path = dir.path().join("no_clean.toml");
-        let fake = dir.path().join(".no_clean.toml.tmp.99999");
+        let fake = dir.path().join(".no_clean.toml.tmp.99999-0");
         fs::write(&fake, "stale").unwrap();
 
         let strategy = FileStorageStrategy::new().with_cleanup(false);

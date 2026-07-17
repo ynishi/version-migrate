@@ -10,6 +10,7 @@ use thiserror::Error;
 ///
 /// Each variant carries a human-readable message describing the failed step.
 #[derive(Debug, Error)]
+#[non_exhaustive]
 pub enum FormatConvertError {
     /// Failed to serialize a JSON value to an intermediate string.
     #[error("json→toml serialize: {0}")]

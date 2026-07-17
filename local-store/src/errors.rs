@@ -10,6 +10,7 @@ use crate::format_convert::FormatConvertError;
 ///
 /// Identifies the specific type of I/O operation that failed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum IoOperationKind {
     /// Reading from a file
     Read,

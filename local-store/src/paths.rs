@@ -9,6 +9,7 @@ use std::path::PathBuf;
 ///
 /// Determines how configuration and data directories are resolved.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
+#[non_exhaustive]
 pub enum PathStrategy {
     /// Use OS-standard directories (default).
     ///
@@ -18,10 +19,12 @@ pub enum PathStrategy {
     #[default]
     System,
 
-    /// Force XDG Base Directory specification on all platforms.
+    /// Force XDG Base Directory layout on all platforms.
     ///
-    /// Uses `~/.config/` for config and `~/.local/share/` for data
-    /// on all platforms (Linux, macOS, Windows).
+    /// Respects `XDG_CONFIG_HOME` / `XDG_DATA_HOME` when set to an absolute
+    /// path (relative or empty values are ignored, per the XDG Base Directory
+    /// specification); otherwise falls back to `~/.config/` for config and
+    /// `~/.local/share/` for data on all platforms (Linux, macOS, Windows).
     ///
     /// This is useful for applications that want consistent paths
     /// across platforms (e.g., VSCode, Neovim, orcs).
@@ -29,8 +32,26 @@ pub enum PathStrategy {
 
     /// Use a custom base directory.
     ///
-    /// All paths will be resolved relative to this base directory.
+    /// Config resolves to `<base>/<app_name>`, while data resolves to
+    /// `<base>/data/<app_name>` (the extra `data` segment keeps config and
+    /// data separated under a single base).
     CustomBase(PathBuf),
+}
+
+/// Resolve an XDG base directory.
+///
+/// Uses the environment variable when it is set to an absolute path (per the
+/// XDG Base Directory spec, relative or empty values are ignored); otherwise
+/// falls back to `$HOME/<fallback>`.
+fn xdg_base_dir(env_var: &str, fallback: &str) -> Result<PathBuf, StoreError> {
+    if let Some(value) = std::env::var_os(env_var) {
+        let path = PathBuf::from(value);
+        if path.is_absolute() {
+            return Ok(path);
+        }
+    }
+    let home = dirs::home_dir().ok_or(StoreError::HomeDirNotFound)?;
+    Ok(home.join(fallback))
 }
 
 /// Application path manager with configurable resolution strategies.
@@ -209,9 +230,8 @@ impl AppPaths {
                 Ok(base.join(&self.app_name))
             }
             PathStrategy::Xdg => {
-                // Force XDG on all platforms
-                let home = dirs::home_dir().ok_or(StoreError::HomeDirNotFound)?;
-                Ok(home.join(".config").join(&self.app_name))
+                // Force XDG layout on all platforms (env override respected).
+                Ok(xdg_base_dir("XDG_CONFIG_HOME", ".config")?.join(&self.app_name))
             }
             PathStrategy::CustomBase(base) => Ok(base.join(&self.app_name)),
         }
@@ -226,9 +246,8 @@ impl AppPaths {
                 Ok(base.join(&self.app_name))
             }
             PathStrategy::Xdg => {
-                // Force XDG on all platforms
-                let home = dirs::home_dir().ok_or(StoreError::HomeDirNotFound)?;
-                Ok(home.join(".local/share").join(&self.app_name))
+                // Force XDG layout on all platforms (env override respected).
+                Ok(xdg_base_dir("XDG_DATA_HOME", ".local/share")?.join(&self.app_name))
             }
             PathStrategy::CustomBase(base) => Ok(base.join("data").join(&self.app_name)),
         }
@@ -414,14 +433,22 @@ mod tests {
         }
     }
 
+    /// Expected XDG base for tests: env var when set to an absolute path,
+    /// otherwise `$HOME/<fallback>` (mirrors `xdg_base_dir`).
+    fn expected_xdg_base(env_var: &str, fallback: &str) -> std::path::PathBuf {
+        std::env::var_os(env_var)
+            .map(std::path::PathBuf::from)
+            .filter(|p| p.is_absolute())
+            .unwrap_or_else(|| dirs::home_dir().unwrap().join(fallback))
+    }
+
     #[test]
     fn test_xdg_strategy_config_dir() {
         let paths = AppPaths::new("testapp").config_strategy(PathStrategy::Xdg);
         let config_dir = paths.resolve_config_dir().unwrap();
 
-        // Should be ~/.config/testapp on all platforms
-        let home = dirs::home_dir().unwrap();
-        assert_eq!(config_dir, home.join(".config/testapp"));
+        let expected = expected_xdg_base("XDG_CONFIG_HOME", ".config").join("testapp");
+        assert_eq!(config_dir, expected);
     }
 
     #[test]
@@ -429,9 +456,8 @@ mod tests {
         let paths = AppPaths::new("testapp").data_strategy(PathStrategy::Xdg);
         let data_dir = paths.resolve_data_dir().unwrap();
 
-        // Should be ~/.local/share/testapp on all platforms
-        let home = dirs::home_dir().unwrap();
-        assert_eq!(data_dir, home.join(".local/share/testapp"));
+        let expected = expected_xdg_base("XDG_DATA_HOME", ".local/share").join("testapp");
+        assert_eq!(data_dir, expected);
     }
 
     #[test]

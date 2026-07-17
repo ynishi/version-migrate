@@ -7,13 +7,29 @@
 
 use crate::errors::{IoOperationKind, StoreError};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
 
-/// Compute the path to a per-process temporary file for `target_path`.
+/// Per-process monotonic counter appended to temporary file names so that
+/// concurrent writers inside one process never share a temporary path.
+static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
+/// Minimum age before an orphaned temporary file is removed by
+/// [`cleanup_temp_files`].
+///
+/// Files younger than this are considered potentially in-flight (another
+/// thread or process may still be writing them) and are left untouched.
+pub const TMP_CLEANUP_MIN_AGE: Duration = Duration::from_secs(60);
+
+/// Compute the path to a unique temporary file for `target_path`.
 ///
 /// The temporary file is placed in the same directory as `target_path` so
 /// that the subsequent rename stays on the same filesystem.
 ///
-/// Format: `<parent>/.<filename>.tmp.<pid>`
+/// Format: `<parent>/.<filename>.tmp.<pid>-<seq>`
+///
+/// `<seq>` is a per-process monotonic counter, so concurrent writers in the
+/// same process each get a distinct temporary file.
 ///
 /// # Errors
 ///
@@ -35,11 +51,42 @@ pub fn get_temp_path(target_path: &Path) -> Result<PathBuf, StoreError> {
     })?;
 
     let tmp_name = format!(
-        ".{}.tmp.{}",
+        ".{}.tmp.{}-{}",
         file_name.to_string_lossy(),
-        std::process::id()
+        std::process::id(),
+        TMP_SEQ.fetch_add(1, Ordering::Relaxed)
     );
     Ok(parent.join(tmp_name))
+}
+
+/// Fsync the parent directory of `target_path` so that a preceding rename is
+/// durable across power loss (POSIX requires a directory fsync to persist
+/// directory-entry changes).
+///
+/// No-op on non-Unix platforms, where directory handles cannot be synced the
+/// same way.
+///
+/// # Errors
+///
+/// `StoreError::IoError { operation: Sync, … }` if the directory cannot be
+/// opened or synced.
+pub fn sync_parent_dir(target_path: &Path) -> Result<(), StoreError> {
+    #[cfg(unix)]
+    if let Some(parent) = target_path.parent() {
+        if !parent.as_os_str().is_empty() {
+            let map_err = |e: std::io::Error| StoreError::IoError {
+                operation: IoOperationKind::Sync,
+                path: parent.display().to_string(),
+                context: Some("parent directory".to_string()),
+                error: e.to_string(),
+            };
+            let dir = std::fs::File::open(parent).map_err(map_err)?;
+            dir.sync_all().map_err(map_err)?;
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = target_path;
+    Ok(())
 }
 
 /// Rename `tmp_path` to `target_path` atomically, retrying up to
@@ -81,8 +128,25 @@ pub fn atomic_rename(
 /// Remove orphaned `.<filename>.tmp.*` files in the same directory as
 /// `target_path`.
 ///
+/// Only files older than [`TMP_CLEANUP_MIN_AGE`] are removed: a younger file
+/// may belong to a concurrent writer (another thread or process) that has not
+/// yet renamed it into place.
+///
 /// Errors are silently ignored (best-effort cleanup).
 pub fn cleanup_temp_files(target_path: &Path) -> std::io::Result<()> {
+    cleanup_temp_files_with_min_age(target_path, TMP_CLEANUP_MIN_AGE)
+}
+
+/// [`cleanup_temp_files`] with an explicit minimum age threshold.
+///
+/// Files whose modification time is younger than `min_age` (or cannot be
+/// determined) are left untouched.
+///
+/// Errors are silently ignored (best-effort cleanup).
+pub fn cleanup_temp_files_with_min_age(
+    target_path: &Path,
+    min_age: Duration,
+) -> std::io::Result<()> {
     let parent = match target_path.parent() {
         Some(p) => p,
         None => return Ok(()),
@@ -98,7 +162,7 @@ pub fn cleanup_temp_files(target_path: &Path) -> std::io::Result<()> {
     if let Ok(entries) = std::fs::read_dir(parent) {
         for entry in entries.flatten() {
             if let Ok(name) = entry.file_name().into_string() {
-                if name.starts_with(&prefix) {
+                if name.starts_with(&prefix) && is_older_than(&entry.path(), min_age) {
                     let _ = std::fs::remove_file(entry.path());
                 }
             }
@@ -106,6 +170,19 @@ pub fn cleanup_temp_files(target_path: &Path) -> std::io::Result<()> {
     }
 
     Ok(())
+}
+
+/// Best-effort check that a file's mtime is at least `min_age` in the past.
+///
+/// Returns `false` when metadata or mtime is unavailable, or when the mtime
+/// lies in the future — deleting is skipped in all uncertain cases.
+fn is_older_than(path: &Path, min_age: Duration) -> bool {
+    std::fs::metadata(path)
+        .and_then(|m| m.modified())
+        .ok()
+        .and_then(|mtime| mtime.elapsed().ok())
+        .map(|age| age >= min_age)
+        .unwrap_or(false)
 }
 
 // ============================================================================
@@ -161,8 +238,25 @@ pub mod async_io {
     /// Remove orphaned `.<filename>.tmp.*` files in the same directory as
     /// `target_path` (async).
     ///
+    /// Only files older than [`super::TMP_CLEANUP_MIN_AGE`] are removed: a
+    /// younger file may belong to a concurrent writer (another thread or
+    /// process) that has not yet renamed it into place.
+    ///
     /// Errors are silently ignored (best-effort cleanup).
     pub async fn cleanup_temp_files(target_path: &Path) -> std::io::Result<()> {
+        cleanup_temp_files_with_min_age(target_path, super::TMP_CLEANUP_MIN_AGE).await
+    }
+
+    /// [`cleanup_temp_files`] with an explicit minimum age threshold (async).
+    ///
+    /// Files whose modification time is younger than `min_age` (or cannot be
+    /// determined) are left untouched.
+    ///
+    /// Errors are silently ignored (best-effort cleanup).
+    pub async fn cleanup_temp_files_with_min_age(
+        target_path: &Path,
+        min_age: std::time::Duration,
+    ) -> std::io::Result<()> {
         let parent = match target_path.parent() {
             Some(p) => p,
             None => return Ok(()),
@@ -182,12 +276,41 @@ pub mod async_io {
 
         while let Ok(Some(entry)) = entries.next_entry().await {
             if let Ok(name) = entry.file_name().into_string() {
-                if name.starts_with(&prefix) {
+                if name.starts_with(&prefix) && super::is_older_than(&entry.path(), min_age) {
                     let _ = tokio::fs::remove_file(entry.path()).await;
                 }
             }
         }
 
+        Ok(())
+    }
+
+    /// Fsync the parent directory of `target_path` (async) so that a
+    /// preceding rename is durable across power loss.
+    ///
+    /// No-op on non-Unix platforms, where directory handles cannot be synced
+    /// the same way.
+    ///
+    /// # Errors
+    ///
+    /// `StoreError::IoError { operation: Sync, … }` if the directory cannot
+    /// be opened or synced.
+    pub async fn sync_parent_dir(target_path: &Path) -> Result<(), StoreError> {
+        #[cfg(unix)]
+        if let Some(parent) = target_path.parent() {
+            if !parent.as_os_str().is_empty() {
+                let map_err = |e: std::io::Error| StoreError::IoError {
+                    operation: IoOperationKind::Sync,
+                    path: parent.display().to_string(),
+                    context: Some("parent directory (async)".to_string()),
+                    error: e.to_string(),
+                };
+                let dir = tokio::fs::File::open(parent).await.map_err(map_err)?;
+                dir.sync_all().await.map_err(map_err)?;
+            }
+        }
+        #[cfg(not(unix))]
+        let _ = target_path;
         Ok(())
     }
 }
@@ -253,22 +376,52 @@ mod tests {
     }
 
     #[test]
+    fn test_get_temp_path_unique_per_call() {
+        let dir = TempDir::new().unwrap();
+        let target = dir.path().join("config.toml");
+        let tmp1 = get_temp_path(&target).unwrap();
+        let tmp2 = get_temp_path(&target).unwrap();
+        assert_ne!(
+            tmp1, tmp2,
+            "concurrent writers must never share a temp path"
+        );
+    }
+
+    #[test]
     fn test_cleanup_temp_files_removes_matching() {
         let dir = TempDir::new().unwrap();
         let target = dir.path().join("data.toml");
 
-        let stale1 = dir.path().join(".data.toml.tmp.11111");
-        let stale2 = dir.path().join(".data.toml.tmp.22222");
+        let stale1 = dir.path().join(".data.toml.tmp.11111-0");
+        let stale2 = dir.path().join(".data.toml.tmp.22222-0");
         let other = dir.path().join("other.toml");
         fs::write(&stale1, "s1").unwrap();
         fs::write(&stale2, "s2").unwrap();
         fs::write(&other, "keep").unwrap();
 
-        cleanup_temp_files(&target).unwrap();
+        // min_age = 0 so the freshly created files qualify as orphans.
+        cleanup_temp_files_with_min_age(&target, Duration::ZERO).unwrap();
 
         assert!(!stale1.exists(), "stale1 should be removed");
         assert!(!stale2.exists(), "stale2 should be removed");
         assert!(other.exists(), "other.toml should be kept");
+    }
+
+    #[test]
+    fn test_cleanup_temp_files_keeps_fresh_files() {
+        let dir = TempDir::new().unwrap();
+        let target = dir.path().join("data.toml");
+
+        // Simulates another writer's in-flight temp file.
+        let in_flight = dir.path().join(".data.toml.tmp.33333-0");
+        fs::write(&in_flight, "in-flight").unwrap();
+
+        cleanup_temp_files(&target).unwrap();
+
+        assert!(
+            in_flight.exists(),
+            "files younger than TMP_CLEANUP_MIN_AGE must be kept"
+        );
     }
 
     #[test]

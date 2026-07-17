@@ -4,7 +4,7 @@
 [![Documentation](https://docs.rs/local-store/badge.svg)](https://docs.rs/local-store)
 [![License](https://img.shields.io/crates/l/local-store.svg)](https://github.com/ynishi/version-migrate#license)
 
-ローカルストレージ管理を完全に閉じる装置 — path 解決 + ACID file/dir storage + atomic IO + format dispatch。
+ローカルストレージ管理を完全に閉じる装置 — path 解決 + atomic file/dir storage + atomic IO + format dispatch。
 
 `version-migrate` の基盤として使われているほか、スキーマバージョン管理が不要なアプリケーションでも standalone で利用できます。
 
@@ -18,13 +18,13 @@
 
 ## Features
 
-- **Platform-Agnostic Paths**: `AppPaths` + `PathStrategy` で Linux / macOS / Windows のパス解決を統一
-- **Atomic File IO**: write-to-temp + rename による ACID 保証 (`atomic_io` モジュール)
-- **FileStorage**: 単一ファイル設定向けの ACID ストレージ (TOML / JSON、retry、format 変換)
+- **Platform-Agnostic Paths**: `AppPaths` + `PathStrategy` で Linux / macOS / Windows のパス解決を統一 (`Xdg` strategy は `XDG_CONFIG_HOME` / `XDG_DATA_HOME` を尊重)
+- **Atomic File IO**: write-to-temp + fsync + rename + parent dir sync による atomic write (`atomic_io` モジュール)。同一 process 内の並列 write も一意な temp path で安全
+- **FileStorage**: 単一ファイル設定向けの atomic ストレージ (TOML / JSON、retry、format 変換)
 - **DirStorage**: エンティティをファイル単位で管理するディレクトリストレージ (`FilenameEncoding` 付き)
 - **AsyncDirStorage**: `async` feature フラグで有効になる非同期版 DirStorage (`tokio::fs` 使用)
 - **Format Dispatch**: `FormatStrategy` で TOML / JSON を切り替え、`format_convert` で相互変換
-- **Minimal Dependencies**: `dirs` + `thiserror` のみが必須依存
+- **Lean Dependencies**: 必須依存は `dirs` / `thiserror` / `serde` / `serde_json` / `toml` / `base64` / `urlencoding`。`tokio` は `async` feature 時のみ
 
 ## Quick Start
 
@@ -53,12 +53,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let strategy = FileStorageStrategy::default()
         .with_format(FormatStrategy::Json);
 
-    let mut storage = FileStorage::new(config_path, strategy)?;
+    let storage = FileStorage::new(config_path, strategy)?;
 
-    // atomic write (temp + rename)
-    storage.save("config", &Config { name: "hello".into(), value: 42 })?;
+    // atomic write (temp + fsync + rename)
+    let config = Config { name: "hello".into(), value: 42 };
+    storage.write_string(&serde_json::to_string_pretty(&config)?)?;
 
-    let loaded: Config = storage.load("config")?;
+    let loaded: Config = serde_json::from_str(&storage.read_string()?)?;
     println!("{}: {}", loaded.name, loaded.value);
     Ok(())
 }
@@ -71,14 +72,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 | `AppPaths` | アプリ名からコンフィグ・データディレクトリを解決 |
 | `PathStrategy` | `System` / `Xdg` / `CustomBase` の解決戦略 |
 | `PrefPath` | 個別ファイルパスの抽象 |
-| `FileStorage` | 単一ファイル ACID ストレージ |
+| `FileStorage` | 単一ファイル atomic ストレージ |
 | `FileStorageStrategy` | FileStorage の設定 (format / retry / load behavior) |
 | `FormatStrategy` | `Json` / `Toml` の切り替え |
 | `LoadBehavior` | `CreateIfMissing` / `SaveIfMissing` / `ErrorIfMissing` |
 | `DirStorage` | ディレクトリ単位のエンティティ管理 (sync) |
 | `AsyncDirStorage` | 非同期版 DirStorage (`async` feature 必須) |
 | `DirStorageStrategy` | DirStorage の設定 |
-| `FilenameEncoding` | `Plain` / `UrlEncode` / `Base64` |
+| `FilenameEncoding` | `Direct` / `UrlEncode` / `Base64` |
 | `StoreError` | ストレージ操作の統合エラー型 |
 | `IoOperationKind` | エラー診断用の操作種別 |
 | `atomic_io` | write-to-temp + atomic rename の低レベル操作 |
@@ -87,7 +88,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 ## Crate Relationship
 
 ```
-local-store         ← 基盤: path 解決 + ACID IO + format dispatch
+local-store         ← 基盤: path 解決 + atomic IO + format dispatch
     ↑
 version-migrate     ← schema 進化を上に乗せる (FileStorage / DirStorage を再エクスポート)
 ```
@@ -113,8 +114,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let storage = AsyncDirStorage::new(paths, "sessions", strategy).await?;
 
-    storage.save("session", "user@example.com", &my_entity).await?;
-    let loaded: MyEntity = storage.load("session", "user@example.com").await?;
+    // content は opaque な UTF-8 文字列 (serialize は caller 側の責務)
+    storage.save_raw_string("session", "user@example.com", r#"{"active":true}"#).await?;
+    let loaded = storage.load_raw_string("user@example.com").await?;
     Ok(())
 }
 ```

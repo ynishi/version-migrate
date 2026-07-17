@@ -504,6 +504,7 @@ mod async_impl {
         use crate::{FromDomain, IntoDomain, MigratesTo, Versioned};
         use base64::engine::general_purpose::URL_SAFE_NO_PAD;
         use base64::Engine;
+        use local_store::FilenameEncoding;
         use serde::{Deserialize, Serialize};
         use tempfile::TempDir;
 
