@@ -39,7 +39,7 @@ Add this to your `Cargo.toml`:
 
 ```toml
 [dependencies]
-version-migrate = "0.9.0"
+version-migrate = "0.22"
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 ```
@@ -579,15 +579,9 @@ title = "My Task"
 let toml_value: toml::Value = toml::from_str(toml_str)?;
 let task: TaskEntity = migrator.load_from("task", toml_value)?;
 
-// Load from YAML
-let yaml_str = r#"
-version: "1.0.0"
-data:
-  id: "task-1"
-  title: "My Task"
-"#;
-let yaml_value: serde_yaml::Value = serde_yaml::from_str(yaml_str)?;
-let task: TaskEntity = migrator.load_from("task", yaml_value)?;
+// Any other format whose parser produces a value that implements serde's
+// `Serialize` (a `Value` type of that format) is loaded the same way
+// let task: TaskEntity = migrator.load_from("task", other_format_value)?;
 
 // JSON still works with the convenient load() method
 let json = r#"{"version":"1.0.0","data":{"id":"task-1","title":"My Task"}}"#;
@@ -647,9 +641,8 @@ The `load_vec_from` method also supports any serde-compatible format:
 let toml_array: Vec<toml::Value> = /* ... */;
 let domains: Vec<TaskEntity> = migrator.load_vec_from("task", toml_array)?;
 
-// Load from YAML array
-let yaml_array: Vec<serde_yaml::Value> = /* ... */;
-let domains: Vec<TaskEntity> = migrator.load_vec_from("task", yaml_array)?;
+// Any other format whose values implement serde's `Serialize` works the same way
+// let domains: Vec<TaskEntity> = migrator.load_vec_from("task", other_format_array)?;
 ```
 
 ### Hierarchical Structures
@@ -929,7 +922,7 @@ It provides the same ACID guarantees as `FileStorage` but operates on a director
 **`Cargo.toml` for async:**
 ```toml
 [dependencies]
-version-migrate = { version = "0.9.0", features = ["async"] }
+version-migrate = { version = "0.22", features = ["async"] }
 tokio = { version = "1.0", features = ["full"] }
 ```
 

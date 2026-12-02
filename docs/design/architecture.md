@@ -164,9 +164,9 @@ pub fn load<D: DeserializeOwned>(&self, entity: &str, json: &str) -> Result<D, M
 let toml_value: toml::Value = toml::from_str(toml_str)?;
 let entity: DomainModel = migrator.load_from("entity", toml_value)?;
 
-// Load from YAML
-let yaml_value: serde_yaml::Value = serde_yaml::from_str(yaml_str)?;
-let entity: DomainModel = migrator.load_from("entity", yaml_value)?;
+// Any other format whose parser produces a serde `Value` that implements
+// `Serialize` is loaded the same way
+// let entity: DomainModel = migrator.load_from("entity", other_format_value)?;
 
 // Load from JSON (convenient)
 let entity: DomainModel = migrator.load("entity", json_str)?;

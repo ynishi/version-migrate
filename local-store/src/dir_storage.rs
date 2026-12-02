@@ -11,7 +11,7 @@
 //!   `impl Into<String>` (never a concrete enum type).
 
 use crate::{
-    atomic_io,
+    atomic_io::{self, Probed},
     errors::{IoOperationKind, StoreError},
     AppPaths,
 };
@@ -23,6 +23,18 @@ use std::path::{Path, PathBuf};
 // Re-export shared types from storage module so callers can use them from
 // a single import path.
 pub use crate::storage::{AtomicWriteConfig, FormatStrategy};
+
+/// The error for a path whose metadata could not be read for a reason other
+/// than "it does not exist". `context` says which variant (sync or async) hit
+/// it.
+fn metadata_error(path: &Path, error: &std::io::Error, context: &str) -> StoreError {
+    StoreError::IoError {
+        operation: IoOperationKind::Read,
+        path: path.display().to_string(),
+        context: Some(context.to_string()),
+        error: error.to_string(),
+    }
+}
 
 // ============================================================================
 // Configuration types
@@ -211,7 +223,8 @@ impl DirStorage {
     ///
     /// Returns `StoreError::HomeDirNotFound` if `data_dir` cannot be resolved,
     /// or `StoreError::IoError { operation: CreateDir, … }` if the base
-    /// directory cannot be created.
+    /// directory cannot be created, cannot be checked, or exists but is not a
+    /// directory.
     pub fn new(
         paths: AppPaths,
         category: impl Into<String>,
@@ -220,14 +233,7 @@ impl DirStorage {
         let category: String = category.into();
         let base_path = paths.data_dir()?.join(&category);
 
-        if !base_path.exists() {
-            fs::create_dir_all(&base_path).map_err(|e| StoreError::IoError {
-                operation: IoOperationKind::CreateDir,
-                path: base_path.display().to_string(),
-                context: Some("storage base directory".to_string()),
-                error: e.to_string(),
-            })?;
-        }
+        atomic_io::ensure_dir(&base_path, Some("storage base directory"))?;
 
         Ok(Self {
             base_path,
@@ -279,26 +285,22 @@ impl DirStorage {
     ///
     /// - `StoreError::FilenameEncoding` if `id` cannot be encoded.
     /// - `StoreError::IoError { operation: Read, … }` if the file is missing
-    ///   or cannot be read.
+    ///   (the value of [`StoreError::file_not_found`]) or cannot be read (the
+    ///   `error` is then the text of the operating system's error).
     pub fn load_raw_string(&self, id: impl Into<String>) -> Result<String, StoreError> {
         let id: String = id.into();
         let file_path = self.id_to_path(&id)?;
 
-        if !file_path.exists() {
-            return Err(StoreError::IoError {
+        match atomic_io::probe(fs::read_to_string(&file_path)) {
+            Ok(Probed::Found(content)) => Ok(content),
+            Ok(Probed::Missing) => Err(StoreError::file_not_found(&file_path)),
+            Err(e) => Err(StoreError::IoError {
                 operation: IoOperationKind::Read,
                 path: file_path.display().to_string(),
                 context: None,
-                error: "File not found".to_string(),
-            });
+                error: e.to_string(),
+            }),
         }
-
-        fs::read_to_string(&file_path).map_err(|e| StoreError::IoError {
-            operation: IoOperationKind::Read,
-            path: file_path.display().to_string(),
-            context: None,
-            error: e.to_string(),
-        })
     }
 
     /// List all entity IDs stored in the base directory.
@@ -315,6 +317,10 @@ impl DirStorage {
     ///
     /// - `StoreError::IoError { operation: ReadDir, … }` if the directory
     ///   cannot be read.
+    /// - `StoreError::IoError { operation: Read, … }` if an entry with the
+    ///   configured extension cannot be checked (for example a symlink loop).
+    ///   An entry that disappeared since the directory was read, and a dangling
+    ///   symlink, are skipped.
     /// - `StoreError::FilenameEncoding` if a filename cannot be decoded.
     pub fn list_ids(&self) -> Result<Vec<String>, StoreError> {
         let entries = fs::read_dir(&self.base_path).map_err(|e| StoreError::IoError {
@@ -337,14 +343,24 @@ impl DirStorage {
 
             let path = entry.path();
 
-            if path.is_file() {
-                if let Some(ext) = path.extension() {
-                    if ext == extension.as_str() {
-                        if let Some(id) = self.path_to_id(&path)? {
-                            ids.push(id);
-                        }
+            // Only entries with the configured extension are checked.
+            if !path
+                .extension()
+                .is_some_and(|ext| ext == extension.as_str())
+            {
+                continue;
+            }
+
+            match atomic_io::probe(fs::metadata(&path)) {
+                Ok(Probed::Found(metadata)) if metadata.is_file() => {
+                    if let Some(id) = self.path_to_id(&path)? {
+                        ids.push(id);
                     }
                 }
+                // Not a file, or gone since the directory was read (a dangling
+                // symlink included): not an entity.
+                Ok(Probed::Found(_)) | Ok(Probed::Missing) => {}
+                Err(e) => return Err(metadata_error(&path, &e, "metadata")),
             }
         }
 
@@ -361,15 +377,25 @@ impl DirStorage {
     /// # Returns
     ///
     /// `true` if the encoded file exists and is a regular file; `false`
-    /// otherwise.
+    /// if there is nothing at the path (a dangling symlink included) or it is
+    /// not a regular file.
     ///
     /// # Errors
     ///
-    /// `StoreError::FilenameEncoding` if `id` cannot be encoded.
+    /// - `StoreError::FilenameEncoding` if `id` cannot be encoded.
+    /// - `StoreError::IoError { operation: Read, context: Some("metadata"), … }`
+    ///   if the path cannot be checked (for example a parent directory cannot be
+    ///   read, or a path component is not a directory). This is not reported as
+    ///   `Ok(false)`.
     pub fn exists(&self, id: impl Into<String>) -> Result<bool, StoreError> {
         let id: String = id.into();
         let file_path = self.id_to_path(&id)?;
-        Ok(file_path.exists() && file_path.is_file())
+
+        match atomic_io::probe(fs::metadata(&file_path)) {
+            Ok(Probed::Found(metadata)) => Ok(metadata.is_file()),
+            Ok(Probed::Missing) => Ok(false),
+            Err(e) => Err(metadata_error(&file_path, &e, "metadata")),
+        }
     }
 
     /// Delete the file associated with an entity ID.
@@ -389,22 +415,23 @@ impl DirStorage {
     /// # Errors
     ///
     /// - `StoreError::FilenameEncoding` if `id` cannot be encoded.
-    /// - `StoreError::IoError { operation: Delete, … }` if the file exists but
-    ///   cannot be removed.
+    /// - `StoreError::IoError { operation: Delete, … }` if the file cannot be
+    ///   removed, including when it cannot be determined whether it exists (for
+    ///   example a path component is not a directory). Only "there is no such
+    ///   file" is `Ok(())`. A dangling symlink is removed (the link itself).
     pub fn delete(&self, id: impl Into<String>) -> Result<(), StoreError> {
         let id: String = id.into();
         let file_path = self.id_to_path(&id)?;
 
-        if file_path.exists() {
-            fs::remove_file(&file_path).map_err(|e| StoreError::IoError {
+        match atomic_io::probe(fs::remove_file(&file_path)) {
+            Ok(Probed::Found(())) | Ok(Probed::Missing) => Ok(()),
+            Err(e) => Err(StoreError::IoError {
                 operation: IoOperationKind::Delete,
                 path: file_path.display().to_string(),
                 context: None,
                 error: e.to_string(),
-            })?;
+            }),
         }
-
-        Ok(())
     }
 
     /// Returns a reference to the resolved base directory path.
@@ -560,9 +587,9 @@ pub use async_impl::AsyncDirStorage;
 
 #[cfg(feature = "async")]
 mod async_impl {
-    use super::{DirStorageStrategy, FilenameEncoding};
+    use super::{metadata_error, DirStorageStrategy, FilenameEncoding};
     use crate::{
-        atomic_io,
+        atomic_io::{self, Probed},
         errors::{IoOperationKind, StoreError},
         AppPaths,
     };
@@ -602,7 +629,8 @@ mod async_impl {
         /// # Errors
         ///
         /// `StoreError::HomeDirNotFound` or `StoreError::IoError { operation:
-        /// CreateDir, … }`.
+        /// CreateDir, … }` (the base directory cannot be created, cannot be
+        /// checked, or exists but is not a directory).
         pub async fn new(
             paths: AppPaths,
             category: impl Into<String>,
@@ -611,16 +639,8 @@ mod async_impl {
             let category: String = category.into();
             let base_path = paths.data_dir()?.join(&category);
 
-            if !tokio::fs::try_exists(&base_path).await.unwrap_or(false) {
-                tokio::fs::create_dir_all(&base_path)
-                    .await
-                    .map_err(|e| StoreError::IoError {
-                        operation: IoOperationKind::CreateDir,
-                        path: base_path.display().to_string(),
-                        context: Some("storage base directory (async)".to_string()),
-                        error: e.to_string(),
-                    })?;
-            }
+            atomic_io::async_io::ensure_dir(&base_path, Some("storage base directory (async)"))
+                .await?;
 
             Ok(Self {
                 base_path,
@@ -668,28 +688,23 @@ mod async_impl {
         /// # Errors
         ///
         /// `StoreError::FilenameEncoding` or `StoreError::IoError { operation:
-        /// Read, … }` (including "File not found").
+        /// Read, … }`. A missing file is the value of
+        /// [`StoreError::file_not_found`]; for any other failure the `error`
+        /// is the text of the operating system's error.
         pub async fn load_raw_string(&self, id: impl Into<String>) -> Result<String, StoreError> {
             let id: String = id.into();
             let file_path = self.id_to_path(&id)?;
 
-            if !tokio::fs::try_exists(&file_path).await.unwrap_or(false) {
-                return Err(StoreError::IoError {
-                    operation: IoOperationKind::Read,
-                    path: file_path.display().to_string(),
-                    context: None,
-                    error: "File not found".to_string(),
-                });
-            }
-
-            tokio::fs::read_to_string(&file_path)
-                .await
-                .map_err(|e| StoreError::IoError {
+            match atomic_io::probe(tokio::fs::read_to_string(&file_path).await) {
+                Ok(Probed::Found(content)) => Ok(content),
+                Ok(Probed::Missing) => Err(StoreError::file_not_found(&file_path)),
+                Err(e) => Err(StoreError::IoError {
                     operation: IoOperationKind::Read,
                     path: file_path.display().to_string(),
                     context: None,
                     error: e.to_string(),
-                })
+                }),
+            }
         }
 
         /// List all entity IDs stored in the base directory (async).
@@ -703,8 +718,11 @@ mod async_impl {
         ///
         /// # Errors
         ///
-        /// `StoreError::IoError { operation: ReadDir, … }` or
-        /// `StoreError::FilenameEncoding`.
+        /// `StoreError::IoError { operation: ReadDir, … }`,
+        /// `StoreError::IoError { operation: Read, … }` if an entry with the
+        /// configured extension cannot be checked (an entry that disappeared
+        /// since the directory was read, and a dangling symlink, are skipped),
+        /// or `StoreError::FilenameEncoding`.
         pub async fn list_ids(&self) -> Result<Vec<String>, StoreError> {
             let mut entries =
                 tokio::fs::read_dir(&self.base_path)
@@ -731,24 +749,24 @@ mod async_impl {
             {
                 let path = entry.path();
 
-                let metadata =
-                    tokio::fs::metadata(&path)
-                        .await
-                        .map_err(|e| StoreError::IoError {
-                            operation: IoOperationKind::Read,
-                            path: path.display().to_string(),
-                            context: Some("metadata (async)".to_string()),
-                            error: e.to_string(),
-                        })?;
+                // Only entries with the configured extension are checked.
+                if !path
+                    .extension()
+                    .is_some_and(|ext| ext == extension.as_str())
+                {
+                    continue;
+                }
 
-                if metadata.is_file() {
-                    if let Some(ext) = path.extension() {
-                        if ext == extension.as_str() {
-                            if let Some(id) = self.path_to_id(&path)? {
-                                ids.push(id);
-                            }
+                match atomic_io::probe(tokio::fs::metadata(&path).await) {
+                    Ok(Probed::Found(metadata)) if metadata.is_file() => {
+                        if let Some(id) = self.path_to_id(&path)? {
+                            ids.push(id);
                         }
                     }
+                    // Not a file, or gone since the directory was read (a
+                    // dangling symlink included): not an entity.
+                    Ok(Probed::Found(_)) | Ok(Probed::Missing) => {}
+                    Err(e) => return Err(metadata_error(&path, &e, "metadata (async)")),
                 }
             }
 
@@ -764,30 +782,26 @@ mod async_impl {
         ///
         /// # Returns
         ///
-        /// `true` if the encoded file exists and is a regular file.
+        /// `true` if the encoded file exists and is a regular file; `false`
+        /// if there is nothing at the path (a dangling symlink included) or it
+        /// is not a regular file.
         ///
         /// # Errors
         ///
-        /// `StoreError::FilenameEncoding` if `id` cannot be encoded.
+        /// - `StoreError::FilenameEncoding` if `id` cannot be encoded.
+        /// - `StoreError::IoError { operation: Read, context: Some("metadata
+        ///   (async)"), … }` if the path cannot be checked (for example a
+        ///   parent directory cannot be read, or a path component is not a
+        ///   directory). This is not reported as `Ok(false)`.
         pub async fn exists(&self, id: impl Into<String>) -> Result<bool, StoreError> {
             let id: String = id.into();
             let file_path = self.id_to_path(&id)?;
 
-            if !tokio::fs::try_exists(&file_path).await.unwrap_or(false) {
-                return Ok(false);
+            match atomic_io::probe(tokio::fs::metadata(&file_path).await) {
+                Ok(Probed::Found(metadata)) => Ok(metadata.is_file()),
+                Ok(Probed::Missing) => Ok(false),
+                Err(e) => Err(metadata_error(&file_path, &e, "metadata (async)")),
             }
-
-            let metadata =
-                tokio::fs::metadata(&file_path)
-                    .await
-                    .map_err(|e| StoreError::IoError {
-                        operation: IoOperationKind::Read,
-                        path: file_path.display().to_string(),
-                        context: Some("metadata (async)".to_string()),
-                        error: e.to_string(),
-                    })?;
-
-            Ok(metadata.is_file())
         }
 
         /// Delete the file associated with an entity ID (async).
@@ -805,23 +819,22 @@ mod async_impl {
         /// # Errors
         ///
         /// `StoreError::FilenameEncoding` or `StoreError::IoError { operation:
-        /// Delete, … }`.
+        /// Delete, … }`. Only "there is no such file" is `Ok(())`; a failure
+        /// to determine whether the file exists is an error. A dangling
+        /// symlink is removed (the link itself).
         pub async fn delete(&self, id: impl Into<String>) -> Result<(), StoreError> {
             let id: String = id.into();
             let file_path = self.id_to_path(&id)?;
 
-            if tokio::fs::try_exists(&file_path).await.unwrap_or(false) {
-                tokio::fs::remove_file(&file_path)
-                    .await
-                    .map_err(|e| StoreError::IoError {
-                        operation: IoOperationKind::Delete,
-                        path: file_path.display().to_string(),
-                        context: None,
-                        error: e.to_string(),
-                    })?;
+            match atomic_io::probe(tokio::fs::remove_file(&file_path).await) {
+                Ok(Probed::Found(())) | Ok(Probed::Missing) => Ok(()),
+                Err(e) => Err(StoreError::IoError {
+                    operation: IoOperationKind::Delete,
+                    path: file_path.display().to_string(),
+                    context: None,
+                    error: e.to_string(),
+                }),
             }
-
-            Ok(())
         }
 
         /// Returns a reference to the resolved base directory path.
@@ -1023,6 +1036,162 @@ mod async_impl {
                 .delete("no-such-id")
                 .await
                 .expect("delete of missing id should be Ok(())");
+        }
+
+        // ---- a failed check is not "does not exist" ------------------------
+
+        /// Replace the base directory of `storage` with a regular file, so that
+        /// `<base>/<id>.json` fails with "not a directory" instead of NotFound.
+        #[cfg(unix)]
+        fn replace_base_with_file(storage: &AsyncDirStorage) {
+            std::fs::remove_dir_all(storage.base_path()).unwrap();
+            std::fs::write(storage.base_path(), "not a directory").unwrap();
+        }
+
+        /// `StoreError::IoError` fields, or a panic that prints `err`.
+        fn io_parts(err: StoreError) -> (IoOperationKind, Option<String>, String) {
+            match err {
+                StoreError::IoError {
+                    operation,
+                    context,
+                    error,
+                    ..
+                } => (operation, context, error),
+                other => panic!("expected IoError, got {:?}", other),
+            }
+        }
+
+        async fn new_storage(tmp: &TempDir) -> AsyncDirStorage {
+            AsyncDirStorage::new(make_paths(tmp), "items", DirStorageStrategy::default())
+                .await
+                .unwrap()
+        }
+
+        #[cfg(unix)]
+        #[tokio::test]
+        async fn test_async_exists_reports_a_check_that_failed() {
+            let tmp = TempDir::new().unwrap();
+            let storage = new_storage(&tmp).await;
+            replace_base_with_file(&storage);
+
+            let result = storage.exists("any").await;
+
+            assert!(
+                matches!(result, Err(StoreError::IoError { .. })),
+                "expected Err(IoError), got {:?}",
+                result
+            );
+        }
+
+        #[cfg(unix)]
+        #[tokio::test]
+        async fn test_async_delete_reports_a_check_that_failed() {
+            let tmp = TempDir::new().unwrap();
+            let storage = new_storage(&tmp).await;
+            replace_base_with_file(&storage);
+
+            let err = storage
+                .delete("any")
+                .await
+                .expect_err("delete must not succeed");
+
+            assert_eq!(io_parts(err).0, IoOperationKind::Delete);
+        }
+
+        #[cfg(unix)]
+        #[tokio::test]
+        async fn test_async_load_raw_string_reports_a_check_that_failed() {
+            let tmp = TempDir::new().unwrap();
+            let storage = new_storage(&tmp).await;
+            replace_base_with_file(&storage);
+
+            let err = storage
+                .load_raw_string("any")
+                .await
+                .expect_err("load must fail");
+
+            let (operation, _, error) = io_parts(err);
+            assert_eq!(operation, IoOperationKind::Read);
+            assert_ne!(error, "File not found", "the OS error must be kept");
+        }
+
+        #[tokio::test]
+        async fn test_async_new_fails_when_the_base_path_is_a_regular_file() {
+            let tmp = TempDir::new().unwrap();
+            let paths = make_paths(&tmp);
+            std::fs::write(paths.data_dir().unwrap().join("items"), "x").unwrap();
+
+            let result = AsyncDirStorage::new(paths, "items", DirStorageStrategy::default()).await;
+
+            match result {
+                Err(StoreError::IoError {
+                    operation, context, ..
+                }) => {
+                    assert_eq!(operation, IoOperationKind::CreateDir);
+                    assert_eq!(context.as_deref(), Some("storage base directory (async)"));
+                }
+                Err(other) => panic!("expected IoError(CreateDir), got {:?}", other),
+                Ok(_) => panic!("expected an error"),
+            }
+        }
+
+        #[cfg(unix)]
+        #[tokio::test]
+        async fn test_async_list_ids_reports_a_matching_entry_that_cannot_be_checked() {
+            let tmp = TempDir::new().unwrap();
+            let storage = new_storage(&tmp).await;
+            let loop_link = storage.base_path().join("a.json");
+            std::os::unix::fs::symlink(&loop_link, &loop_link).unwrap();
+
+            let err = storage.list_ids().await.expect_err("list_ids must fail");
+
+            assert_eq!(io_parts(err).0, IoOperationKind::Read);
+        }
+
+        #[cfg(unix)]
+        #[tokio::test]
+        async fn test_async_list_ids_does_not_check_entries_with_another_extension() {
+            let tmp = TempDir::new().unwrap();
+            let storage = new_storage(&tmp).await;
+            let loop_link = storage.base_path().join("a.txt");
+            std::os::unix::fs::symlink(&loop_link, &loop_link).unwrap();
+            storage.save_raw_string("x", "real", "r").await.unwrap();
+
+            assert_eq!(storage.list_ids().await.unwrap(), vec!["real".to_string()]);
+        }
+
+        #[cfg(unix)]
+        #[tokio::test]
+        async fn test_async_list_ids_skips_a_dangling_symlink() {
+            let tmp = TempDir::new().unwrap();
+            let storage = new_storage(&tmp).await;
+            std::os::unix::fs::symlink(
+                storage.base_path().join("no-such-target"),
+                storage.base_path().join("gone.json"),
+            )
+            .unwrap();
+            storage.save_raw_string("x", "real", "r").await.unwrap();
+
+            assert_eq!(storage.list_ids().await.unwrap(), vec!["real".to_string()]);
+        }
+
+        #[cfg(unix)]
+        #[tokio::test]
+        async fn test_async_delete_removes_a_dangling_symlink() {
+            let tmp = TempDir::new().unwrap();
+            let storage = new_storage(&tmp).await;
+            let link = storage.base_path().join("gone.json");
+            std::os::unix::fs::symlink(storage.base_path().join("no-such-target"), &link).unwrap();
+            assert!(!storage.exists("gone").await.unwrap(), "exists stays false");
+            let (_, _, error) = io_parts(storage.load_raw_string("gone").await.unwrap_err());
+            assert_eq!(error, "File not found", "load stays File not found");
+
+            storage.delete("gone").await.expect("delete is Ok(())");
+
+            assert!(
+                std::fs::symlink_metadata(&link).is_err(),
+                "the link itself must be removed"
+            );
         }
     }
 }
@@ -1268,6 +1437,157 @@ mod tests {
             matches!(err, StoreError::FilenameEncoding { .. }),
             "expected FilenameEncoding, got {:?}",
             err
+        );
+    }
+
+    // ---- T4: a failed check is not "does not exist" ----------------------
+
+    /// Replace the base directory of `storage` with a regular file, so that
+    /// `<base>/<id>.json` fails with "not a directory" instead of NotFound.
+    #[cfg(unix)]
+    fn replace_base_with_file(storage: &DirStorage) {
+        std::fs::remove_dir_all(storage.base_path()).unwrap();
+        std::fs::write(storage.base_path(), "not a directory").unwrap();
+    }
+
+    /// `StoreError::IoError` fields, or a panic that prints `err`.
+    fn io_parts(err: StoreError) -> (IoOperationKind, Option<String>, String) {
+        match err {
+            StoreError::IoError {
+                operation,
+                context,
+                error,
+                ..
+            } => (operation, context, error),
+            other => panic!("expected IoError, got {:?}", other),
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_exists_reports_a_check_that_failed() {
+        let tmp = TempDir::new().unwrap();
+        let storage =
+            DirStorage::new(make_paths(&tmp), "items", DirStorageStrategy::default()).unwrap();
+        replace_base_with_file(&storage);
+
+        let result = storage.exists("any");
+
+        assert!(
+            matches!(result, Err(StoreError::IoError { .. })),
+            "expected Err(IoError), got {:?}",
+            result
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_delete_reports_a_check_that_failed() {
+        let tmp = TempDir::new().unwrap();
+        let storage =
+            DirStorage::new(make_paths(&tmp), "items", DirStorageStrategy::default()).unwrap();
+        replace_base_with_file(&storage);
+
+        let err = storage.delete("any").expect_err("delete must not succeed");
+
+        assert_eq!(io_parts(err).0, IoOperationKind::Delete);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_load_raw_string_reports_a_check_that_failed() {
+        let tmp = TempDir::new().unwrap();
+        let storage =
+            DirStorage::new(make_paths(&tmp), "items", DirStorageStrategy::default()).unwrap();
+        replace_base_with_file(&storage);
+
+        let err = storage.load_raw_string("any").expect_err("load must fail");
+
+        let (operation, _, error) = io_parts(err);
+        assert_eq!(operation, IoOperationKind::Read);
+        assert_ne!(error, "File not found", "the OS error must be kept");
+    }
+
+    #[test]
+    fn test_new_fails_when_the_base_path_is_a_regular_file() {
+        let tmp = TempDir::new().unwrap();
+        let paths = make_paths(&tmp);
+        std::fs::write(paths.data_dir().unwrap().join("items"), "x").unwrap();
+
+        let result = DirStorage::new(paths, "items", DirStorageStrategy::default());
+
+        match result {
+            Err(StoreError::IoError {
+                operation, context, ..
+            }) => {
+                assert_eq!(operation, IoOperationKind::CreateDir);
+                assert_eq!(context.as_deref(), Some("storage base directory"));
+            }
+            Err(other) => panic!("expected IoError(CreateDir), got {:?}", other),
+            Ok(_) => panic!("expected an error"),
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_list_ids_reports_a_matching_entry_that_cannot_be_checked() {
+        let tmp = TempDir::new().unwrap();
+        let storage =
+            DirStorage::new(make_paths(&tmp), "items", DirStorageStrategy::default()).unwrap();
+        let loop_link = storage.base_path().join("a.json");
+        std::os::unix::fs::symlink(&loop_link, &loop_link).unwrap();
+
+        let err = storage.list_ids().expect_err("list_ids must fail");
+
+        assert_eq!(io_parts(err).0, IoOperationKind::Read);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_list_ids_does_not_check_entries_with_another_extension() {
+        let tmp = TempDir::new().unwrap();
+        let storage =
+            DirStorage::new(make_paths(&tmp), "items", DirStorageStrategy::default()).unwrap();
+        let loop_link = storage.base_path().join("a.txt");
+        std::os::unix::fs::symlink(&loop_link, &loop_link).unwrap();
+        storage.save_raw_string("x", "real", "r").unwrap();
+
+        assert_eq!(storage.list_ids().unwrap(), vec!["real".to_string()]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_list_ids_skips_a_dangling_symlink() {
+        let tmp = TempDir::new().unwrap();
+        let storage =
+            DirStorage::new(make_paths(&tmp), "items", DirStorageStrategy::default()).unwrap();
+        std::os::unix::fs::symlink(
+            storage.base_path().join("no-such-target"),
+            storage.base_path().join("gone.json"),
+        )
+        .unwrap();
+        storage.save_raw_string("x", "real", "r").unwrap();
+
+        assert_eq!(storage.list_ids().unwrap(), vec!["real".to_string()]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_delete_removes_a_dangling_symlink() {
+        let tmp = TempDir::new().unwrap();
+        let storage =
+            DirStorage::new(make_paths(&tmp), "items", DirStorageStrategy::default()).unwrap();
+        let link = storage.base_path().join("gone.json");
+        std::os::unix::fs::symlink(storage.base_path().join("no-such-target"), &link).unwrap();
+        assert!(!storage.exists("gone").unwrap(), "exists stays false");
+        let (_, _, error) = io_parts(storage.load_raw_string("gone").unwrap_err());
+        assert_eq!(error, "File not found", "load stays File not found");
+
+        storage.delete("gone").expect("delete is Ok(())");
+
+        assert!(
+            std::fs::symlink_metadata(&link).is_err(),
+            "the link itself must be removed"
         );
     }
 }

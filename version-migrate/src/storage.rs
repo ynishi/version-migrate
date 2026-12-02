@@ -4,7 +4,7 @@
 //! file operations and layers `ConfigMigrator`-based schema evolution on top.
 
 use crate::{ConfigMigrator, MigrationError, Migrator, Queryable};
-use local_store::{FileStorageStrategy, FormatStrategy, LoadBehavior};
+use local_store::{FileStorageStrategy, FormatStrategy, LoadBehavior, Loaded};
 use serde_json::Value as JsonValue;
 use std::path::{Path, PathBuf};
 
@@ -44,61 +44,28 @@ impl FileStorage {
     /// - `CreateIfMissing`: Creates empty config if file doesn't exist
     /// - `SaveIfMissing`: Creates empty config and saves it if file doesn't exist
     /// - `ErrorIfMissing`: Returns error if file doesn't exist
+    ///
+    /// The file counts as missing only when the operating system reports that it
+    /// does not exist. If that cannot be determined (for example a path
+    /// component is not a directory), `new` returns the error whatever the load
+    /// behavior is.
     pub fn new(
         path: PathBuf,
         migrator: Migrator,
         strategy: FileStorageStrategy,
     ) -> Result<Self, MigrationError> {
-        // Track whether the file existed before we open it.
-        let file_was_missing = !path.exists();
-
         // Build an inner strategy that always uses CreateIfMissing so the raw
         // layer does not interfere with our own LoadBehavior logic.
         let inner_strategy = FileStorageStrategy {
             load_behavior: LoadBehavior::CreateIfMissing,
             ..strategy.clone()
         };
-        let inner = local_store::FileStorage::new(path.clone(), inner_strategy)
-            .map_err(MigrationError::Store)?;
+        let inner =
+            local_store::FileStorage::new(path, inner_strategy).map_err(MigrationError::Store)?;
 
-        // Determine the JSON string we hand to ConfigMigrator.
-        let json_string = if !file_was_missing {
-            // File existed: read it and convert to JSON.
-            let raw = inner.read_string().map_err(MigrationError::Store)?;
-            if raw.trim().is_empty() {
-                "{}".to_string()
-            } else {
-                match strategy.format {
-                    FormatStrategy::Toml => {
-                        let tv: toml::Value = toml::from_str(&raw)
-                            .map_err(|e| MigrationError::TomlParseError(e.to_string()))?;
-                        let jv = toml_to_json(tv)?;
-                        serde_json::to_string(&jv)
-                            .map_err(|e| MigrationError::SerializationError(e.to_string()))?
-                    }
-                    FormatStrategy::Json => raw,
-                }
-            }
-        } else {
-            // File was missing: apply LoadBehavior.
-            match strategy.load_behavior {
-                LoadBehavior::ErrorIfMissing => {
-                    return Err(MigrationError::Store(local_store::StoreError::IoError {
-                        operation: local_store::IoOperationKind::Read,
-                        path: path.display().to_string(),
-                        context: None,
-                        error: "File not found".to_string(),
-                    }));
-                }
-                LoadBehavior::CreateIfMissing | LoadBehavior::SaveIfMissing => {
-                    if let Some(ref default_value) = strategy.default_value {
-                        serde_json::to_string(default_value)
-                            .map_err(|e| MigrationError::SerializationError(e.to_string()))?
-                    } else {
-                        "{}".to_string()
-                    }
-                }
-            }
+        let (json_string, save_after_load) = match initial_json(&inner, &strategy)? {
+            InitialJson::File(json) | InitialJson::Default(json) => (json, false),
+            InitialJson::DefaultToSave(json) => (json, true),
         };
 
         let config = ConfigMigrator::from(&json_string, migrator)?;
@@ -108,8 +75,7 @@ impl FileStorage {
             strategy,
         };
 
-        // When SaveIfMissing is set and the file was absent, persist now.
-        if file_was_missing && storage.strategy.load_behavior == LoadBehavior::SaveIfMissing {
+        if save_after_load {
             storage.save()?;
         }
 
@@ -195,6 +161,73 @@ impl FileStorage {
     /// A reference to the file path where the configuration is stored.
     pub fn path(&self) -> &Path {
         self.inner.path()
+    }
+}
+
+// ============================================================================
+// Initial JSON (shared by `FileStorage` and `VersionedFileStorage`)
+// ============================================================================
+
+/// Where the JSON handed to `ConfigMigrator` came from.
+pub(crate) enum InitialJson {
+    /// The file exists; its content, converted to JSON.
+    File(String),
+    /// The file was missing; the JSON is the default value (or `{}`). Nothing is written.
+    Default(String),
+    /// The file was missing and `LoadBehavior::SaveIfMissing` asks the caller to save.
+    DefaultToSave(String),
+}
+
+/// Decide the JSON that `ConfigMigrator` starts from.
+///
+/// Reads the file once through `inner`. An existing file is converted to JSON
+/// (an empty or whitespace-only file is `{}`); for a missing file
+/// `strategy.load_behavior` decides. This is the only place in this crate that
+/// reads `LoadBehavior`.
+///
+/// # Errors
+///
+/// `MigrationError::Store` when the file cannot be read, or when it is missing
+/// and the behavior is `ErrorIfMissing`; the format conversion errors for an
+/// existing file; `MigrationError::SerializationError` for a default value that
+/// cannot be serialised.
+pub(crate) fn initial_json(
+    inner: &local_store::FileStorage,
+    strategy: &FileStorageStrategy,
+) -> Result<InitialJson, MigrationError> {
+    match inner.load().map_err(MigrationError::Store)? {
+        Loaded::Existing(raw) => {
+            if raw.trim().is_empty() {
+                return Ok(InitialJson::File("{}".to_string()));
+            }
+            let json = match strategy.format {
+                FormatStrategy::Toml => {
+                    let tv: toml::Value = toml::from_str(&raw)
+                        .map_err(|e| MigrationError::TomlParseError(e.to_string()))?;
+                    let jv = toml_to_json(tv)?;
+                    serde_json::to_string(&jv)
+                        .map_err(|e| MigrationError::SerializationError(e.to_string()))?
+                }
+                FormatStrategy::Json => raw,
+            };
+            Ok(InitialJson::File(json))
+        }
+        Loaded::Missing => match strategy.load_behavior {
+            LoadBehavior::ErrorIfMissing => Err(MigrationError::Store(
+                local_store::StoreError::file_not_found(inner.path()),
+            )),
+            LoadBehavior::CreateIfMissing => Ok(InitialJson::Default(default_json(strategy)?)),
+            LoadBehavior::SaveIfMissing => Ok(InitialJson::DefaultToSave(default_json(strategy)?)),
+        },
+    }
+}
+
+/// The JSON text of `strategy.default_value`, or `{}` when there is none.
+fn default_json(strategy: &FileStorageStrategy) -> Result<String, MigrationError> {
+    match strategy.default_value {
+        Some(ref default_value) => serde_json::to_string(default_value)
+            .map_err(|e| MigrationError::SerializationError(e.to_string())),
+        None => Ok("{}".to_string()),
     }
 }
 
@@ -374,6 +407,45 @@ mod tests {
                 local_store::StoreError::IoError { .. }
             ))
         ));
+    }
+
+    /// A path under a regular file: the OS answers "not a directory", not NotFound.
+    #[cfg(unix)]
+    fn path_under_a_regular_file(dir: &TempDir) -> PathBuf {
+        let file = dir.path().join("plain-file");
+        std::fs::write(&file, "x").unwrap();
+        file.join("config.toml")
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_error_if_missing_reports_a_check_that_failed() {
+        let temp_dir = TempDir::new().unwrap();
+        let path = path_under_a_regular_file(&temp_dir);
+        let strategy = FileStorageStrategy::new().with_load_behavior(LoadBehavior::ErrorIfMissing);
+
+        match FileStorage::new(path, setup_migrator(), strategy) {
+            Err(MigrationError::Store(local_store::StoreError::IoError { error, .. })) => {
+                assert_ne!(error, "File not found", "the OS error must be kept")
+            }
+            Err(other) => panic!("expected Store(IoError), got {:?}", other),
+            Ok(_) => panic!("expected an error"),
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_create_if_missing_reports_a_check_that_failed() {
+        let temp_dir = TempDir::new().unwrap();
+        let path = path_under_a_regular_file(&temp_dir);
+        let strategy = FileStorageStrategy::new().with_load_behavior(LoadBehavior::CreateIfMissing);
+
+        let result = FileStorage::new(path, setup_migrator(), strategy);
+
+        assert!(
+            matches!(result, Err(MigrationError::Store(_))),
+            "a file that cannot be checked is not a missing file"
+        );
     }
 
     #[test]

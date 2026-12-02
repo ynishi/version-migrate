@@ -185,7 +185,9 @@ impl VersionedDirStorage {
     ///
     /// # Errors
     ///
-    /// Returns `MigrationError::Store` if ID encoding fails.
+    /// Returns `MigrationError::Store` if ID encoding fails, or if it cannot be
+    /// determined whether the file exists (for example a path component is not
+    /// a directory); that is not reported as `Ok(false)`.
     pub fn exists(&self, id: impl Into<String>) -> Result<bool, MigrationError> {
         self.inner.exists(id).map_err(store_err_to_migration)
     }

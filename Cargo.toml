@@ -7,8 +7,9 @@ members = [
 ]
 
 [workspace.package]
-version = "0.21.0"
+version = "0.22.0"
 edition = "2021"
+rust-version = "1.71"
 authors = ["Yutaka Nishimura"]
 license = "MIT OR Apache-2.0"
 repository = "https://github.com/ynishi/version-migrate"
@@ -19,9 +20,19 @@ keywords = ["migration", "versioning", "schema", "persistence"]
 categories = ["data-structures", "encoding"]
 
 [workspace.dependencies]
-serde = { version = "1.0", features = ["derive"] }
-serde_json = "1.0"
+serde = { version = "1.0.145", features = ["derive"] }
+serde_json = "1.0.25"
 thiserror = "2.0"
 semver = "1.0.27"
-log = "0.4"
-async-trait = "0.1"
+log = "0.4.4"
+async-trait = "0.1.7"
+# Lower bounds are the minimum that `make minimal-versions-check` accepts.
+tokio = "1.26"
+toml = "0.8"
+base64 = "0.22.1"
+urlencoding = "2.1.3"
+tempfile = "3.0"
+# Internal crates. The only place that states the version each crate requires.
+# proc-macro is used only together with the same version of the main crate, so it is pinned with `=`.
+version-migrate-macro = { path = "version-migrate-macro", version = "=0.22.0" }
+local-store = { path = "local-store", version = "0.3.0" }

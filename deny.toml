@@ -1,0 +1,15 @@
+# cargo-deny configuration. `make audit` runs `cargo deny check advisories`.
+#
+# This file is the reference for what `make audit` rejects.
+# Only [advisories] is configured; licenses, bans and sources are not checked.
+
+[advisories]
+# Unmaintained crates are errors, direct and transitive ("all").
+unmaintained = "all"
+# A yanked crate version is an error.
+yanked = "deny"
+# Vulnerability advisories are errors (cargo-deny default).
+#
+# To ignore an advisory, add its id here with a comment that gives the reason
+# and the date to review it again, one advisory per entry.
+ignore = []

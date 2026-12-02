@@ -33,7 +33,7 @@ pub use errors::{IoOperationKind, StoreError};
 pub use format_convert::{json_to_toml, FormatConvertError};
 pub use paths::{AppPaths, PathStrategy, PrefPath};
 pub use storage::{
-    AtomicWriteConfig, FileStorage, FileStorageStrategy, FormatStrategy, LoadBehavior,
+    AtomicWriteConfig, FileStorage, FileStorageStrategy, FormatStrategy, LoadBehavior, Loaded,
 };
 
 #[cfg(feature = "async")]

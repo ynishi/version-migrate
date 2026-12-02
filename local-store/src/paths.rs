@@ -2,8 +2,9 @@
 //!
 //! Provides unified path resolution strategies across different platforms.
 
-use crate::errors::{IoOperationKind, StoreError};
-use std::path::PathBuf;
+use crate::atomic_io;
+use crate::errors::StoreError;
+use std::path::{Path, PathBuf};
 
 /// Path resolution strategy.
 ///
@@ -142,7 +143,8 @@ impl AppPaths {
     /// # Errors
     ///
     /// Returns `StoreError::HomeDirNotFound` if the home directory cannot be determined.
-    /// Returns `StoreError::IoError` if directory creation fails.
+    /// Returns `StoreError::IoError` if directory creation fails, or if the path
+    /// exists but is not a directory.
     ///
     /// # Example
     ///
@@ -168,7 +170,8 @@ impl AppPaths {
     /// # Errors
     ///
     /// Returns `StoreError::HomeDirNotFound` if the home directory cannot be determined.
-    /// Returns `StoreError::IoError` if directory creation fails.
+    /// Returns `StoreError::IoError` if directory creation fails, or if the path
+    /// exists but is not a directory.
     ///
     /// # Example
     ///
@@ -254,16 +257,10 @@ impl AppPaths {
     }
 
     /// Ensure a directory exists, creating it if necessary.
-    fn ensure_dir_exists(&self, path: &PathBuf) -> Result<(), StoreError> {
-        if !path.exists() {
-            std::fs::create_dir_all(path).map_err(|e| StoreError::IoError {
-                operation: IoOperationKind::CreateDir,
-                path: path.display().to_string(),
-                context: None,
-                error: e.to_string(),
-            })?;
-        }
-        Ok(())
+    ///
+    /// Fails if `path` exists but is not a directory.
+    fn ensure_dir_exists(&self, path: &Path) -> Result<(), StoreError> {
+        atomic_io::ensure_dir(path, None)
     }
 }
 
@@ -321,7 +318,8 @@ impl PrefPath {
     /// # Errors
     ///
     /// Returns `StoreError::HomeDirNotFound` if the home directory cannot be determined.
-    /// Returns `StoreError::IoError` if directory creation fails.
+    /// Returns `StoreError::IoError` if directory creation fails, or if the path
+    /// exists but is not a directory.
     ///
     /// # Example
     ///
@@ -372,22 +370,17 @@ impl PrefPath {
     }
 
     /// Ensure a directory exists, creating it if necessary.
-    fn ensure_dir_exists(&self, path: &PathBuf) -> Result<(), StoreError> {
-        if !path.exists() {
-            std::fs::create_dir_all(path).map_err(|e| StoreError::IoError {
-                operation: IoOperationKind::CreateDir,
-                path: path.display().to_string(),
-                context: None,
-                error: e.to_string(),
-            })?;
-        }
-        Ok(())
+    ///
+    /// Fails if `path` exists but is not a directory.
+    fn ensure_dir_exists(&self, path: &Path) -> Result<(), StoreError> {
+        atomic_io::ensure_dir(path, None)
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::errors::IoOperationKind;
     use tempfile::TempDir;
 
     #[test]
@@ -516,6 +509,27 @@ mod tests {
 
         assert!(test_path.exists());
         assert!(test_path.is_dir());
+    }
+
+    #[test]
+    fn test_data_dir_fails_when_the_path_is_a_regular_file() {
+        let temp_dir = TempDir::new().unwrap();
+        let custom_base = temp_dir.path().to_path_buf();
+        std::fs::create_dir_all(custom_base.join("data")).unwrap();
+        std::fs::write(custom_base.join("data").join("testapp"), "x").unwrap();
+
+        let paths =
+            AppPaths::new("testapp").data_strategy(PathStrategy::CustomBase(custom_base.clone()));
+
+        match paths.data_dir() {
+            Err(StoreError::IoError {
+                operation, context, ..
+            }) => {
+                assert_eq!(operation, IoOperationKind::CreateDir);
+                assert_eq!(context, None);
+            }
+            other => panic!("expected IoError(CreateDir), got {:?}", other),
+        }
     }
 
     #[test]

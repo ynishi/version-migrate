@@ -1,6 +1,7 @@
 //! Error types for local store operations.
 
 use std::fmt;
+use std::path::Path;
 
 use thiserror::Error;
 
@@ -110,9 +111,49 @@ pub enum StoreError {
     FormatConvert(#[from] FormatConvertError),
 }
 
+impl StoreError {
+    /// The error for a file that is not there: `IoError { operation: Read,
+    /// context: None, error: "File not found" }` for `path`.
+    ///
+    /// This is the one place that builds this value. [`StoreError`] carries the
+    /// reason as text, so a caller can still only tell "missing" from other read
+    /// failures by comparing `error` with `"File not found"`; [`FileStorage::load`]
+    /// tells them apart by type.
+    ///
+    /// [`FileStorage::load`]: crate::FileStorage::load
+    pub fn file_not_found(path: &Path) -> Self {
+        Self::IoError {
+            operation: IoOperationKind::Read,
+            path: path.display().to_string(),
+            context: None,
+            error: "File not found".to_string(),
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_file_not_found_value() {
+        let err = StoreError::file_not_found(Path::new("/a/b.toml"));
+
+        match err {
+            StoreError::IoError {
+                operation,
+                path,
+                context,
+                error,
+            } => {
+                assert_eq!(operation, IoOperationKind::Read);
+                assert_eq!(path, "/a/b.toml");
+                assert_eq!(context, None);
+                assert_eq!(error, "File not found");
+            }
+            other => panic!("expected IoError, got {:?}", other),
+        }
+    }
 
     #[test]
     fn test_store_error_io_error_display_without_context() {

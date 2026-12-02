@@ -285,74 +285,6 @@ description = "TOML description"
 }
 
 #[test]
-fn test_load_from_yaml() {
-    // Create YAML representation of versioned data
-    let yaml_str = r#"
-version: "1.0.0"
-data:
-  id: "task-yaml"
-  title: "Task from YAML"
-"#;
-
-    // Parse YAML
-    let yaml_value: serde_yaml::Value =
-        serde_yaml::from_str(yaml_str).expect("Failed to parse YAML");
-
-    // Setup migrator
-    let task_path = Migrator::define("task")
-        .from::<TaskV1_0_0>()
-        .step::<TaskV1_1_0>()
-        .into::<TaskEntity>();
-
-    let mut migrator = Migrator::new();
-    migrator.register(task_path).unwrap();
-
-    // Load from YAML using load_from
-    let task: TaskEntity = migrator
-        .load_from("task", yaml_value)
-        .expect("Failed to load from YAML");
-
-    // Verify the result
-    assert_eq!(task.id, "task-yaml");
-    assert_eq!(task.title, "Task from YAML");
-    assert_eq!(task.description, None); // Default from migration
-}
-
-#[test]
-fn test_load_from_yaml_latest_version() {
-    // Create YAML representation with latest version
-    let yaml_str = r#"
-version: "1.1.0"
-data:
-  id: "task-yaml-latest"
-  title: "Latest Task from YAML"
-  description: "YAML description"
-"#;
-
-    // Parse YAML
-    let yaml_value: serde_yaml::Value =
-        serde_yaml::from_str(yaml_str).expect("Failed to parse YAML");
-
-    // Setup migrator
-    let task_path = Migrator::define("task")
-        .from::<TaskV1_1_0>()
-        .into::<TaskEntity>();
-
-    let mut migrator = Migrator::new();
-    migrator.register(task_path).unwrap();
-
-    // Load from YAML
-    let task: TaskEntity = migrator
-        .load_from("task", yaml_value)
-        .expect("Failed to load from YAML");
-
-    // Verify the result
-    assert_eq!(task.id, "task-yaml-latest");
-    assert_eq!(task.title, "Latest Task from YAML");
-    assert_eq!(task.description, Some("YAML description".to_string()));
-}
-
-#[test]
 fn test_load_from_multi_format_consistency() {
     // Setup migrator once
     let task_path = Migrator::define("task")
@@ -374,13 +306,6 @@ id = "multi-format"
 title = "Multi Format Test"
 "#;
 
-    let yaml_str = r#"
-version: "1.0.0"
-data:
-  id: "multi-format"
-  title: "Multi Format Test"
-"#;
-
     // Load from JSON
     let from_json: TaskEntity = migrator.load("task", json_str).expect("JSON load failed");
 
@@ -390,15 +315,8 @@ data:
         .load_from("task", toml_value)
         .expect("TOML load failed");
 
-    // Load from YAML
-    let yaml_value: serde_yaml::Value = serde_yaml::from_str(yaml_str).expect("YAML parse failed");
-    let from_yaml: TaskEntity = migrator
-        .load_from("task", yaml_value)
-        .expect("YAML load failed");
-
-    // All should produce the same result
+    // Both should produce the same result
     assert_eq!(from_json, from_toml);
-    assert_eq!(from_json, from_yaml);
     assert_eq!(from_json.id, "multi-format");
     assert_eq!(from_json.title, "Multi Format Test");
 }

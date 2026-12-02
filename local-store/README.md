@@ -30,7 +30,7 @@
 
 ```toml
 [dependencies]
-local-store = "0.1.0"
+local-store = "0.3"
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 ```
@@ -99,7 +99,7 @@ version-migrate     ← schema 進化を上に乗せる (FileStorage / DirStorag
 
 ```toml
 [dependencies]
-local-store = { version = "0.1.0", features = ["async"] }
+local-store = { version = "0.3", features = ["async"] }
 tokio = { version = "1.0", features = ["full"] }
 ```
 

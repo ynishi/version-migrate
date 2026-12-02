@@ -4,7 +4,7 @@
 //! directory sync) and format dispatch.
 //! This module is intentionally free of any migration or versioning logic.
 
-use crate::atomic_io;
+use crate::atomic_io::{self, Probed};
 use crate::errors::{IoOperationKind, StoreError};
 use crate::format_convert::json_to_toml;
 use serde_json::Value as JsonValue;
@@ -45,6 +45,13 @@ impl Default for AtomicWriteConfig {
 ///
 /// Downstream code is expected to match exhaustively on this enum; adding a
 /// variant is a breaking change by design.
+///
+/// The value is applied in two layers, and what gets written differs:
+/// [`FileStorage::new`] (this crate) writes `default_value` as is, while the
+/// `version-migrate` storages build their inner `FileStorage` with
+/// `CreateIfMissing` and apply the caller's value themselves, so that the
+/// default goes through migration before it is saved. Only one of the two
+/// layers acts on the value in any one construction.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LoadBehavior {
     /// Proceed normally with empty content if file is missing.
@@ -116,6 +123,15 @@ impl FileStorageStrategy {
     }
 }
 
+/// What [`FileStorage::load`] found at the storage path.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Loaded {
+    /// The file exists; its content.
+    Existing(String),
+    /// There is no file at the path.
+    Missing,
+}
+
 /// Raw file storage with atomic-write guarantees.
 ///
 /// Holds only `path` and `strategy`; no migration or versioning state.
@@ -129,48 +145,73 @@ pub struct FileStorage {
 impl FileStorage {
     /// Create a new `FileStorage` and handle missing-file behavior.
     ///
-    /// - `CreateIfMissing`: succeeds without writing when file is absent.
+    /// - `CreateIfMissing`: succeeds without writing when file is absent. The
+    ///   path is not checked.
     /// - `SaveIfMissing`: serializes `strategy.default_value` (or `{}`) and writes it.
     /// - `ErrorIfMissing`: returns `StoreError` when file is absent.
+    ///
+    /// For `SaveIfMissing` and `ErrorIfMissing` the file counts as absent only
+    /// when the operating system reports that it does not exist. If that cannot
+    /// be determined (for example a parent directory cannot be read, or a path
+    /// component is not a directory), the call fails with
+    /// `StoreError::IoError { operation: Read, context: Some("metadata"), … }`
+    /// instead of treating the file as absent.
+    ///
+    /// # Errors
+    ///
+    /// `StoreError::IoError`; for an absent file with `ErrorIfMissing` it is the
+    /// value of [`StoreError::file_not_found`].
     pub fn new(path: PathBuf, strategy: FileStorageStrategy) -> Result<Self, StoreError> {
-        let file_was_missing = !path.exists();
-
-        if file_was_missing {
-            match strategy.load_behavior {
-                LoadBehavior::ErrorIfMissing => {
-                    return Err(StoreError::IoError {
-                        operation: IoOperationKind::Read,
-                        path: path.display().to_string(),
-                        context: None,
-                        error: "File not found".to_string(),
-                    });
+        match strategy.load_behavior {
+            LoadBehavior::CreateIfMissing => {
+                // Nothing to do; caller reads via read_string() on demand.
+                Ok(Self { path, strategy })
+            }
+            LoadBehavior::ErrorIfMissing => match Self::probe_file(&path)? {
+                Probed::Found(()) => Ok(Self { path, strategy }),
+                Probed::Missing => Err(StoreError::file_not_found(&path)),
+            },
+            LoadBehavior::SaveIfMissing => {
+                let probed = Self::probe_file(&path)?;
+                let storage = Self { path, strategy };
+                match probed {
+                    Probed::Found(()) => {}
+                    Probed::Missing => {
+                        // Serialize default_value (or "{}") and persist immediately.
+                        let content = storage.default_value_as_string()?;
+                        storage.write_string(&content)?;
+                    }
                 }
-                LoadBehavior::CreateIfMissing => {
-                    // Nothing to do; caller reads via read_string() on demand.
-                }
-                LoadBehavior::SaveIfMissing => {
-                    // Serialize default_value (or "{}") and persist immediately.
-                    let storage = Self { path, strategy };
-                    let content = storage.default_value_as_string()?;
-                    storage.write_string(&content)?;
-                    return Ok(storage);
-                }
+                Ok(storage)
             }
         }
-
-        Ok(Self { path, strategy })
     }
 
     /// Read raw file contents as a string.
     ///
-    /// Returns the content exactly as stored on disk.
+    /// Returns the content exactly as stored on disk. A missing file is an
+    /// error here, like any other failed read; use [`FileStorage::load`] to
+    /// tell a missing file apart from a read that failed.
     pub fn read_string(&self) -> Result<String, StoreError> {
-        fs::read_to_string(&self.path).map_err(|e| StoreError::IoError {
-            operation: IoOperationKind::Read,
-            path: self.path.display().to_string(),
-            context: None,
-            error: e.to_string(),
-        })
+        fs::read_to_string(&self.path).map_err(|e| self.read_error(&e))
+    }
+
+    /// Read the file, telling a missing file apart from a failed read.
+    ///
+    /// Unlike [`FileStorage::read_string`], which returns `Err` for a missing
+    /// file too, this returns `Ok(Loaded::Missing)` when the operating system
+    /// reports that the file does not exist. Every other failure (permission
+    /// denied, a path component that is not a directory, ...) is an `Err`.
+    ///
+    /// # Errors
+    ///
+    /// `StoreError::IoError { operation: Read, … }`.
+    pub fn load(&self) -> Result<Loaded, StoreError> {
+        match atomic_io::probe(fs::read_to_string(&self.path)) {
+            Ok(Probed::Found(content)) => Ok(Loaded::Existing(content)),
+            Ok(Probed::Missing) => Ok(Loaded::Missing),
+            Err(e) => Err(self.read_error(&e)),
+        }
     }
 
     /// Write `content` to the file atomically.
@@ -198,6 +239,35 @@ impl FileStorage {
     // -------------------------------------------------------------------------
     // Private helpers
     // -------------------------------------------------------------------------
+
+    /// Whether something exists at `path`, as reported by the operating system.
+    ///
+    /// # Errors
+    ///
+    /// `StoreError::IoError { operation: Read, context: Some("metadata"), … }`
+    /// when that cannot be determined.
+    fn probe_file(path: &Path) -> Result<Probed<()>, StoreError> {
+        match atomic_io::probe(fs::metadata(path)) {
+            Ok(Probed::Found(_)) => Ok(Probed::Found(())),
+            Ok(Probed::Missing) => Ok(Probed::Missing),
+            Err(e) => Err(StoreError::IoError {
+                operation: IoOperationKind::Read,
+                path: path.display().to_string(),
+                context: Some("metadata".to_string()),
+                error: e.to_string(),
+            }),
+        }
+    }
+
+    /// The error for a failed read of the storage file.
+    fn read_error(&self, e: &std::io::Error) -> StoreError {
+        StoreError::IoError {
+            operation: IoOperationKind::Read,
+            path: self.path.display().to_string(),
+            context: None,
+            error: e.to_string(),
+        }
+    }
 
     /// Serialize `strategy.default_value` (or `"{}"`) into the on-disk format.
     fn default_value_as_string(&self) -> Result<String, StoreError> {
@@ -287,6 +357,103 @@ mod tests {
                 ..
             })
         ));
+    }
+
+    // -----------------------------------------------------------------------
+    // A check that failed is not "the file does not exist"
+    // -----------------------------------------------------------------------
+
+    /// A path under a regular file: the OS answers "not a directory", not NotFound.
+    #[cfg(unix)]
+    fn path_under_a_regular_file(dir: &TempDir) -> PathBuf {
+        let file = dir.path().join("plain-file");
+        fs::write(&file, "x").unwrap();
+        file.join("config.toml")
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_new_error_if_missing_reports_a_check_that_failed() {
+        let dir = TempDir::new().unwrap();
+        let path = path_under_a_regular_file(&dir);
+        let strategy = FileStorageStrategy::new().with_load_behavior(LoadBehavior::ErrorIfMissing);
+
+        match FileStorage::new(path, strategy) {
+            Err(StoreError::IoError { error, .. }) => {
+                assert_ne!(error, "File not found", "the OS error must be kept")
+            }
+            Err(other) => panic!("expected IoError, got {:?}", other),
+            Ok(_) => panic!("expected an error"),
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_new_save_if_missing_reports_a_check_that_failed() {
+        let dir = TempDir::new().unwrap();
+        let path = path_under_a_regular_file(&dir);
+        let strategy = FileStorageStrategy::new().with_load_behavior(LoadBehavior::SaveIfMissing);
+
+        match FileStorage::new(path, strategy) {
+            Err(StoreError::IoError {
+                operation, context, ..
+            }) => {
+                assert_eq!(operation, IoOperationKind::Read);
+                assert_eq!(context.as_deref(), Some("metadata"));
+            }
+            Err(other) => panic!("expected IoError, got {:?}", other),
+            Ok(_) => panic!("expected an error"),
+        }
+    }
+
+    #[test]
+    fn test_load_tells_an_existing_file_from_a_missing_one() {
+        let dir = TempDir::new().unwrap();
+        let present = dir.path().join("present.toml");
+        fs::write(&present, "a = 1\n").unwrap();
+        let missing = dir.path().join("missing.toml");
+
+        let present = FileStorage::new(present, FileStorageStrategy::default()).unwrap();
+        let missing = FileStorage::new(missing, FileStorageStrategy::default()).unwrap();
+
+        assert_eq!(
+            present.load().unwrap(),
+            Loaded::Existing("a = 1\n".to_string())
+        );
+        assert_eq!(missing.load().unwrap(), Loaded::Missing);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_load_reports_a_read_that_failed() {
+        let dir = TempDir::new().unwrap();
+        let path = path_under_a_regular_file(&dir);
+        let storage = FileStorage::new(path, FileStorageStrategy::default()).unwrap();
+
+        match storage.load() {
+            Err(StoreError::IoError {
+                operation, error, ..
+            }) => {
+                assert_eq!(operation, IoOperationKind::Read);
+                assert_ne!(error, "File not found");
+            }
+            other => panic!("expected IoError(Read), got {:?}", other),
+        }
+    }
+
+    #[test]
+    fn test_new_error_if_missing_uses_the_file_not_found_value() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("absent.toml");
+        let strategy = FileStorageStrategy::new().with_load_behavior(LoadBehavior::ErrorIfMissing);
+
+        match FileStorage::new(path.clone(), strategy) {
+            Err(err) => assert_eq!(
+                format!("{}", err),
+                format!("{}", StoreError::file_not_found(&path))
+            ),
+            Ok(_) => panic!("expected an error"),
+        }
     }
 
     // -----------------------------------------------------------------------

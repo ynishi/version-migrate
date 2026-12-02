@@ -33,6 +33,64 @@ const PRESERVED_MODE_MASK: u32 = 0o777;
 /// thread or process may still be writing them) and are left untouched.
 pub const TMP_CLEANUP_MIN_AGE: Duration = Duration::from_secs(60);
 
+/// Outcome of an I/O operation on a path that may not exist.
+pub(crate) enum Probed<T> {
+    /// The operation succeeded.
+    Found(T),
+    /// The operation failed with `NotFound`: there is nothing at the path.
+    Missing,
+}
+
+/// Sort the result of an I/O operation into "found", "missing" or "failed".
+///
+/// `NotFound` becomes [`Probed::Missing`]; every other error is returned as is.
+/// This is the only place in the crate that decides what "missing" means: an
+/// error that is not `NotFound` (permission denied, a path component that is not
+/// a directory, a symlink loop, ...) says nothing about whether the path exists.
+pub(crate) fn probe<T>(result: std::io::Result<T>) -> std::io::Result<Probed<T>> {
+    match result {
+        Ok(value) => Ok(Probed::Found(value)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Probed::Missing),
+        Err(e) => Err(e),
+    }
+}
+
+/// The `error` text of the `ensure_dir` failure for a path that is not a
+/// directory.
+const NOT_A_DIRECTORY: &str = "path exists and is not a directory";
+
+/// A `CreateDir` error for `path`, carrying the caller's `context` as is.
+fn create_dir_error(path: &Path, context: Option<&'static str>, error: String) -> StoreError {
+    StoreError::IoError {
+        operation: IoOperationKind::CreateDir,
+        path: path.display().to_string(),
+        context: context.map(str::to_string),
+        error,
+    }
+}
+
+/// Make sure `path` is a directory, creating it (and its parents) when missing.
+///
+/// `context` is the caller's label for the directory; it goes into every error
+/// as is.
+///
+/// A directory that exists is left alone (no `mkdir` call). A path that exists
+/// but is not a directory, or whose state cannot be determined, is an error
+/// instead of being treated as missing.
+///
+/// # Errors
+///
+/// `StoreError::IoError { operation: CreateDir, … }`.
+pub(crate) fn ensure_dir(path: &Path, context: Option<&'static str>) -> Result<(), StoreError> {
+    match probe(std::fs::metadata(path)) {
+        Ok(Probed::Found(metadata)) if metadata.is_dir() => Ok(()),
+        Ok(Probed::Found(_)) => Err(create_dir_error(path, context, NOT_A_DIRECTORY.to_string())),
+        Ok(Probed::Missing) => std::fs::create_dir_all(path)
+            .map_err(|e| create_dir_error(path, context, e.to_string())),
+        Err(e) => Err(create_dir_error(path, context, e.to_string())),
+    }
+}
+
 /// Compute the path to a unique temporary file for `target_path`.
 ///
 /// The temporary file is placed in the same directory as `target_path` so
@@ -169,8 +227,9 @@ pub fn atomic_rename(
 ///
 /// # Errors
 ///
-/// `StoreError::IoError` with the operation that failed: `CreateDir`, `Read`
-/// (metadata of an existing target), `Create` (temporary file),
+/// `StoreError::IoError` with the operation that failed: `CreateDir` (the parent
+/// directory cannot be created, cannot be checked, or exists but is not a
+/// directory), `Read` (metadata of an existing target), `Create` (temporary file),
 /// `SetPermissions`, `Write`, `Sync`, or `Rename`. When the temporary file
 /// cannot be removed after a failure, that is added to the `context` of the
 /// returned error.
@@ -180,13 +239,8 @@ pub fn write_atomic(
     config: &AtomicWriteConfig,
 ) -> Result<(), StoreError> {
     if let Some(parent) = target.parent() {
-        if !parent.as_os_str().is_empty() && !parent.exists() {
-            std::fs::create_dir_all(parent).map_err(|e| StoreError::IoError {
-                operation: IoOperationKind::CreateDir,
-                path: parent.display().to_string(),
-                context: Some("parent directory".to_string()),
-                error: e.to_string(),
-            })?;
+        if !parent.as_os_str().is_empty() {
+            ensure_dir(parent, Some("parent directory"))?;
         }
     }
 
@@ -227,9 +281,9 @@ pub fn write_atomic(
 fn existing_mode(target: &Path) -> Result<Option<u32>, StoreError> {
     use std::os::unix::fs::MetadataExt;
 
-    match std::fs::metadata(target) {
-        Ok(metadata) => Ok(Some(metadata.mode() & PRESERVED_MODE_MASK)),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+    match probe(std::fs::metadata(target)) {
+        Ok(Probed::Found(metadata)) => Ok(Some(metadata.mode() & PRESERVED_MODE_MASK)),
+        Ok(Probed::Missing) => Ok(None),
         // A symlink whose target cannot be resolved (for example a loop) is
         // replaced by the rename like any other link, so there is no mode to
         // carry over.
@@ -466,6 +520,7 @@ pub mod async_io {
     //! `get_temp_path` is synchronous and shared with the sync module;
     //! call `super::get_temp_path(target_path)` from async callers.
 
+    use super::Probed;
     use crate::errors::{IoOperationKind, StoreError};
     use crate::storage::AtomicWriteConfig;
     use std::path::{Path, PathBuf};
@@ -488,17 +543,8 @@ pub mod async_io {
         config: &AtomicWriteConfig,
     ) -> Result<(), StoreError> {
         if let Some(parent) = target.parent() {
-            if !parent.as_os_str().is_empty()
-                && !tokio::fs::try_exists(parent).await.unwrap_or(false)
-            {
-                tokio::fs::create_dir_all(parent)
-                    .await
-                    .map_err(|e| StoreError::IoError {
-                        operation: IoOperationKind::CreateDir,
-                        path: parent.display().to_string(),
-                        context: Some("parent directory (async)".to_string()),
-                        error: e.to_string(),
-                    })?;
+            if !parent.as_os_str().is_empty() {
+                ensure_dir(parent, Some("parent directory (async)")).await?;
             }
         }
 
@@ -536,15 +582,42 @@ pub mod async_io {
         Ok(())
     }
 
+    /// Async counterpart of the sync `ensure_dir`: make sure `path` is a
+    /// directory, creating it (and its parents) when missing.
+    ///
+    /// Same decisions and errors as the sync one; `context` goes into every
+    /// error as is.
+    ///
+    /// # Errors
+    ///
+    /// `StoreError::IoError { operation: CreateDir, … }`.
+    pub(crate) async fn ensure_dir(
+        path: &Path,
+        context: Option<&'static str>,
+    ) -> Result<(), StoreError> {
+        match super::probe(tokio::fs::metadata(path).await) {
+            Ok(Probed::Found(metadata)) if metadata.is_dir() => Ok(()),
+            Ok(Probed::Found(_)) => Err(super::create_dir_error(
+                path,
+                context,
+                super::NOT_A_DIRECTORY.to_string(),
+            )),
+            Ok(Probed::Missing) => tokio::fs::create_dir_all(path)
+                .await
+                .map_err(|e| super::create_dir_error(path, context, e.to_string())),
+            Err(e) => Err(super::create_dir_error(path, context, e.to_string())),
+        }
+    }
+
     /// The permission bits of the file currently at `target`, or `None` when
     /// there is no such file.
     #[cfg(unix)]
     async fn existing_mode(target: &Path) -> Result<Option<u32>, StoreError> {
         use std::os::unix::fs::MetadataExt;
 
-        match tokio::fs::metadata(target).await {
-            Ok(metadata) => Ok(Some(metadata.mode() & super::PRESERVED_MODE_MASK)),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        match super::probe(tokio::fs::metadata(target).await) {
+            Ok(Probed::Found(metadata)) => Ok(Some(metadata.mode() & super::PRESERVED_MODE_MASK)),
+            Ok(Probed::Missing) => Ok(None),
             // A symlink whose target cannot be resolved (for example a loop)
             // is replaced by the rename like any other link, so there is no
             // mode to carry over.
@@ -800,6 +873,67 @@ pub mod async_io {
                 .collect()
         }
 
+        /// `StoreError::IoError` fields, or a panic that prints `err`.
+        fn create_dir_parts(err: StoreError) -> (IoOperationKind, Option<String>, String) {
+            match err {
+                StoreError::IoError {
+                    operation,
+                    context,
+                    error,
+                    ..
+                } => (operation, context, error),
+                other => panic!("expected IoError, got {:?}", other),
+            }
+        }
+
+        #[tokio::test]
+        async fn test_async_ensure_dir_leaves_an_existing_directory_alone() {
+            let dir = TempDir::new().unwrap();
+            fs::write(dir.path().join("keep"), "x").unwrap();
+
+            ensure_dir(dir.path(), Some("test dir")).await.unwrap();
+
+            assert!(dir.path().join("keep").exists());
+        }
+
+        #[tokio::test]
+        async fn test_async_ensure_dir_creates_a_missing_directory_with_its_parents() {
+            let dir = TempDir::new().unwrap();
+            let path = dir.path().join("a").join("b");
+
+            ensure_dir(&path, Some("test dir")).await.unwrap();
+
+            assert!(path.is_dir());
+        }
+
+        #[tokio::test]
+        async fn test_async_ensure_dir_rejects_a_regular_file() {
+            let dir = TempDir::new().unwrap();
+            let path = dir.path().join("plain-file");
+            fs::write(&path, "x").unwrap();
+
+            let err = ensure_dir(&path, Some("test dir")).await.unwrap_err();
+
+            let (operation, context, error) = create_dir_parts(err);
+            assert_eq!(operation, IoOperationKind::CreateDir);
+            assert_eq!(context.as_deref(), Some("test dir"));
+            assert_eq!(error, "path exists and is not a directory");
+            assert!(path.is_file(), "the file must be left alone");
+        }
+
+        #[tokio::test]
+        async fn test_async_ensure_dir_fails_when_a_parent_is_a_regular_file() {
+            let dir = TempDir::new().unwrap();
+            let file = dir.path().join("plain-file");
+            fs::write(&file, "x").unwrap();
+
+            let err = ensure_dir(&file.join("child"), None).await.unwrap_err();
+
+            let (operation, context, _) = create_dir_parts(err);
+            assert_eq!(operation, IoOperationKind::CreateDir);
+            assert_eq!(context, None);
+        }
+
         #[tokio::test]
         async fn test_async_write_atomic_creates_and_replaces() {
             let dir = TempDir::new().unwrap();
@@ -980,21 +1114,57 @@ pub mod async_io {
             }
 
             #[tokio::test]
-            async fn test_async_write_atomic_reports_metadata_errors_other_than_not_found() {
+            async fn test_async_write_atomic_reports_a_parent_that_is_a_regular_file() {
+                let dir = TempDir::new().unwrap();
+                let file = dir.path().join("plain-file");
+                fs::write(&file, "x").unwrap();
+                // A file used as a directory.
+                let target = file.join("child.toml");
+
+                let result = write_atomic(&target, b"new", &AtomicWriteConfig::default()).await;
+
+                match result {
+                    Err(StoreError::IoError {
+                        operation, context, ..
+                    }) => {
+                        assert_eq!(operation, IoOperationKind::CreateDir);
+                        assert_eq!(context.as_deref(), Some("parent directory (async)"));
+                    }
+                    other => panic!("expected IoError(CreateDir), got {:?}", other),
+                }
+            }
+
+            #[tokio::test]
+            async fn test_async_existing_mode_reports_metadata_errors_other_than_not_found() {
                 let dir = TempDir::new().unwrap();
                 let file = dir.path().join("plain-file");
                 fs::write(&file, "x").unwrap();
                 // A file used as a directory: metadata fails with something other than NotFound.
                 let target = file.join("child.toml");
 
-                let result = write_atomic(&target, b"new", &AtomicWriteConfig::default()).await;
+                let result = existing_mode(&target).await;
 
                 match result {
-                    Err(StoreError::IoError { operation, .. }) => {
-                        assert_eq!(operation, IoOperationKind::Read)
+                    Err(StoreError::IoError {
+                        operation, context, ..
+                    }) => {
+                        assert_eq!(operation, IoOperationKind::Read);
+                        assert_eq!(context.as_deref(), Some("existing file metadata (async)"));
                     }
                     other => panic!("expected IoError(Read), got {:?}", other),
                 }
+            }
+
+            #[tokio::test]
+            async fn test_async_existing_mode_is_none_for_a_missing_file() {
+                let dir = TempDir::new().unwrap();
+
+                assert_eq!(
+                    existing_mode(&dir.path().join("missing.toml"))
+                        .await
+                        .unwrap(),
+                    None
+                );
             }
         }
     }
@@ -1009,6 +1179,86 @@ mod tests {
     use super::*;
     use std::fs;
     use tempfile::TempDir;
+
+    // ------------------------------------------------------------------
+    // probe / ensure_dir
+    // ------------------------------------------------------------------
+
+    #[test]
+    fn test_probe_sorts_a_result_into_found_missing_or_failed() {
+        use std::io::{Error, ErrorKind};
+
+        assert!(matches!(probe(Ok(7)), Ok(Probed::Found(7))));
+        assert!(matches!(
+            probe::<()>(Err(Error::from(ErrorKind::NotFound))),
+            Ok(Probed::Missing)
+        ));
+        assert!(matches!(
+            probe::<()>(Err(Error::from(ErrorKind::PermissionDenied))),
+            Err(e) if e.kind() == ErrorKind::PermissionDenied
+        ));
+    }
+
+    /// `StoreError::IoError` fields, or a panic that prints `err`.
+    fn create_dir_parts(err: StoreError) -> (IoOperationKind, Option<String>, String) {
+        match err {
+            StoreError::IoError {
+                operation,
+                context,
+                error,
+                ..
+            } => (operation, context, error),
+            other => panic!("expected IoError, got {:?}", other),
+        }
+    }
+
+    #[test]
+    fn test_ensure_dir_leaves_an_existing_directory_alone() {
+        let dir = TempDir::new().unwrap();
+        fs::write(dir.path().join("keep"), "x").unwrap();
+
+        ensure_dir(dir.path(), Some("test dir")).unwrap();
+
+        assert!(dir.path().join("keep").exists());
+    }
+
+    #[test]
+    fn test_ensure_dir_creates_a_missing_directory_with_its_parents() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("a").join("b");
+
+        ensure_dir(&path, Some("test dir")).unwrap();
+
+        assert!(path.is_dir());
+    }
+
+    #[test]
+    fn test_ensure_dir_rejects_a_regular_file() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("plain-file");
+        fs::write(&path, "x").unwrap();
+
+        let err = ensure_dir(&path, Some("test dir")).unwrap_err();
+
+        let (operation, context, error) = create_dir_parts(err);
+        assert_eq!(operation, IoOperationKind::CreateDir);
+        assert_eq!(context.as_deref(), Some("test dir"));
+        assert_eq!(error, "path exists and is not a directory");
+        assert!(path.is_file(), "the file must be left alone");
+    }
+
+    #[test]
+    fn test_ensure_dir_fails_when_a_parent_is_a_regular_file() {
+        let dir = TempDir::new().unwrap();
+        let file = dir.path().join("plain-file");
+        fs::write(&file, "x").unwrap();
+
+        let err = ensure_dir(&file.join("child"), None).unwrap_err();
+
+        let (operation, context, _) = create_dir_parts(err);
+        assert_eq!(operation, IoOperationKind::CreateDir);
+        assert_eq!(context, None);
+    }
 
     #[test]
     fn test_get_temp_path_format() {
@@ -1435,14 +1685,35 @@ mod tests {
         }
 
         #[test]
-        fn test_write_atomic_reports_metadata_errors_other_than_not_found() {
+        fn test_write_atomic_reports_a_parent_that_is_a_regular_file() {
+            let dir = TempDir::new().unwrap();
+            let file = dir.path().join("plain-file");
+            fs::write(&file, "x").unwrap();
+            // A file used as a directory.
+            let target = file.join("child.toml");
+
+            let result = write_atomic(&target, b"new", &AtomicWriteConfig::default());
+
+            match result {
+                Err(StoreError::IoError {
+                    operation, context, ..
+                }) => {
+                    assert_eq!(operation, IoOperationKind::CreateDir);
+                    assert_eq!(context.as_deref(), Some("parent directory"));
+                }
+                other => panic!("expected IoError(CreateDir), got {:?}", other),
+            }
+        }
+
+        #[test]
+        fn test_existing_mode_reports_metadata_errors_other_than_not_found() {
             let dir = TempDir::new().unwrap();
             let file = dir.path().join("plain-file");
             fs::write(&file, "x").unwrap();
             // A file used as a directory: metadata fails with something other than NotFound.
             let target = file.join("child.toml");
 
-            let result = write_atomic(&target, b"new", &AtomicWriteConfig::default());
+            let result = existing_mode(&target);
 
             match result {
                 Err(StoreError::IoError {
@@ -1453,6 +1724,16 @@ mod tests {
                 }
                 other => panic!("expected IoError(Read), got {:?}", other),
             }
+        }
+
+        #[test]
+        fn test_existing_mode_is_none_for_a_missing_file() {
+            let dir = TempDir::new().unwrap();
+
+            assert_eq!(
+                existing_mode(&dir.path().join("missing.toml")).unwrap(),
+                None
+            );
         }
 
         #[test]

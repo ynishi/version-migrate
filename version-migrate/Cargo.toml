@@ -2,6 +2,7 @@
 name = "version-migrate"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 authors.workspace = true
 license.workspace = true
 repository.workspace = true
@@ -18,18 +19,17 @@ thiserror = { workspace = true }
 semver = { workspace = true }
 log = { workspace = true }
 async-trait = { workspace = true, optional = true }
-version-migrate-macro = { version = "0.21.0", path = "../version-migrate-macro" }
-toml = "0.8"
-local-store = { path = "../local-store", version = "0.2.0" }
-base64 = "0.22.1"
-urlencoding = "2.1.3"
-tokio = { version = "1.0", features = ["fs", "macros", "rt", "io-util", "time"], optional = true }
+version-migrate-macro = { workspace = true }
+toml = { workspace = true }
+local-store = { workspace = true }
+base64 = { workspace = true }
+urlencoding = { workspace = true }
+tokio = { workspace = true, features = ["fs", "macros", "rt", "io-util", "time"], optional = true }
 
 [dev-dependencies]
-toml = "0.8"
-serde_yaml = "0.9"
-tokio = { version = "1.0", features = ["macros", "rt", "time"] }
-tempfile = "3.0"
+toml = { workspace = true }
+tokio = { workspace = true, features = ["macros", "rt", "time"] }
+tempfile = { workspace = true }
 
 [features]
 default = []
