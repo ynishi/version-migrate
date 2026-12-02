@@ -166,6 +166,14 @@ impl VersionedFileStorage {
     ///
     /// Delegates to `ConfigMigrator::query`.
     ///
+    /// # Unregistered versions
+    ///
+    /// An element whose version string is not one of the registered versions (one newer than
+    /// the latest registered version included) is, by default, read with the latest registered
+    /// type and logged as a warning. With `UnregisteredVersionPolicy::Reject` on the
+    /// `Migrator`, and always from 0.23, the query returns
+    /// `MigrationError::MigrationPathNotDefined`.
+    ///
     /// # Errors
     ///
     /// Returns `MigrationError` if the key is not found or deserialisation fails.

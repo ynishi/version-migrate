@@ -19,7 +19,7 @@
 ## Features
 
 - **Platform-Agnostic Paths**: `AppPaths` + `PathStrategy` で Linux / macOS / Windows のパス解決を統一 (`Xdg` strategy は `XDG_CONFIG_HOME` / `XDG_DATA_HOME` を尊重)
-- **Atomic File IO**: write-to-temp + fsync + rename + parent dir sync による atomic write (`atomic_io` モジュール)。同一 process 内の並列 write も一意な temp path で安全
+- **Atomic File IO**: write-to-temp + fsync + rename + parent dir sync による atomic write (`atomic_io::write_atomic` / `atomic_io::async_io::write_atomic`)。同一 process 内の並列 write も一意な temp path で安全。tmp は排他的に作り (`O_EXCL`)、失敗時は明示的に消す。Unix では既存 file の permission bit (`mode & 0o777`) を引き継ぐ (owner / group / ACL / xattr は引き継がない)
 - **FileStorage**: 単一ファイル設定向けの atomic ストレージ (TOML / JSON、retry、format 変換)
 - **DirStorage**: エンティティをファイル単位で管理するディレクトリストレージ (`FilenameEncoding` 付き)
 - **AsyncDirStorage**: `async` feature フラグで有効になる非同期版 DirStorage (`tokio::fs` 使用)

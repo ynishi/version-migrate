@@ -14,6 +14,7 @@
 //!
 //! If your schema has breaking changes, define a proper migration path instead.
 
+use crate::VersionStanding;
 use serde::{Deserialize, Serialize};
 use std::ops::{Deref, DerefMut};
 
@@ -22,6 +23,15 @@ pub(crate) const DEFAULT_VERSION_KEY: &str = "version";
 
 /// Default key name for the data field in serialized data.
 pub(crate) const DEFAULT_DATA_KEY: &str = "data";
+
+/// Where a `ForwardContext` came from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ForwardOrigin {
+    /// Made by a `Migrator::load_forward*` call, with the standing of the loaded version.
+    Loaded(VersionStanding),
+    /// Made by deserializing a `Forwardable` directly with serde, without a `Migrator`.
+    Detached,
+}
 
 /// Context for forward compatibility operations.
 ///
@@ -33,8 +43,8 @@ pub struct ForwardContext {
     pub(crate) original_version: String,
     /// Fields that were present in the data but not in the target type
     pub(crate) unknown_fields: serde_json::Map<String, serde_json::Value>,
-    /// Whether the load was lossy (unknown version)
-    pub(crate) was_lossy: bool,
+    /// How the context was made, which also tells whether the load was lossy
+    origin: ForwardOrigin,
     /// The version key used in serialization
     pub(crate) version_key: String,
     /// The data key used in serialization (for wrapped format)
@@ -44,11 +54,11 @@ pub struct ForwardContext {
 }
 
 impl ForwardContext {
-    /// Creates a new ForwardContext.
+    /// Creates the context of a `Migrator::load_forward*` call.
     pub(crate) fn new(
         original_version: String,
         unknown_fields: serde_json::Map<String, serde_json::Value>,
-        was_lossy: bool,
+        standing: VersionStanding,
         version_key: String,
         data_key: String,
         was_flat: bool,
@@ -56,10 +66,22 @@ impl ForwardContext {
         Self {
             original_version,
             unknown_fields,
-            was_lossy,
+            origin: ForwardOrigin::Loaded(standing),
             version_key,
             data_key,
             was_flat,
+        }
+    }
+
+    /// Creates the context of a `Forwardable` that was deserialized directly with serde.
+    pub(crate) fn detached() -> Self {
+        Self {
+            original_version: String::new(),
+            unknown_fields: serde_json::Map::new(),
+            origin: ForwardOrigin::Detached,
+            version_key: DEFAULT_VERSION_KEY.to_string(),
+            data_key: DEFAULT_DATA_KEY.to_string(),
+            was_flat: false,
         }
     }
 
@@ -68,9 +90,23 @@ impl ForwardContext {
         &self.original_version
     }
 
-    /// Returns true if the load was lossy (unknown version).
+    /// Returns true if the load was lossy (the version is not a registered one).
     pub fn was_lossy(&self) -> bool {
-        self.was_lossy
+        matches!(
+            self.origin,
+            ForwardOrigin::Loaded(VersionStanding::Newer | VersionStanding::Unregistered)
+        )
+    }
+
+    /// Returns how the version of the loaded data related to the registered migration path.
+    ///
+    /// `None` means the value was not loaded through a `Migrator`: it was deserialized
+    /// directly with serde, so no version was ever compared with a path.
+    pub fn version_standing(&self) -> Option<VersionStanding> {
+        match self.origin {
+            ForwardOrigin::Loaded(standing) => Some(standing),
+            ForwardOrigin::Detached => None,
+        }
     }
 
     /// Returns the unknown fields that were preserved.
@@ -120,9 +156,17 @@ impl<T> Forwardable<T> {
         self.ctx.original_version()
     }
 
-    /// Returns true if the load was lossy (unknown version).
+    /// Returns true if the load was lossy (the version is not a registered one).
     pub fn was_lossy(&self) -> bool {
         self.ctx.was_lossy()
+    }
+
+    /// Returns how the version of the loaded data related to the registered migration path.
+    ///
+    /// `None` means the value was not loaded through a `Migrator`: it was deserialized
+    /// directly with serde, so no version was ever compared with a path.
+    pub fn version_standing(&self) -> Option<VersionStanding> {
+        self.ctx.version_standing()
     }
 
     /// Returns the unknown fields that were preserved.
@@ -176,14 +220,7 @@ impl<'de, T: Deserialize<'de>> Deserialize<'de> for Forwardable<T> {
         let inner = T::deserialize(deserializer)?;
         Ok(Self {
             inner,
-            ctx: ForwardContext::new(
-                String::new(),
-                serde_json::Map::new(),
-                false,
-                DEFAULT_VERSION_KEY.to_string(),
-                DEFAULT_DATA_KEY.to_string(),
-                false,
-            ),
+            ctx: ForwardContext::detached(),
         })
     }
 }
@@ -207,7 +244,7 @@ mod tests {
         let ctx = ForwardContext::new(
             "2.0.0".to_string(),
             serde_json::Map::new(),
-            true,
+            VersionStanding::Newer,
             "version".to_string(),
             "data".to_string(),
             false,
@@ -228,7 +265,7 @@ mod tests {
         let ctx = ForwardContext::new(
             "2.0.0".to_string(),
             serde_json::Map::new(),
-            true,
+            VersionStanding::Newer,
             "version".to_string(),
             "data".to_string(),
             false,
@@ -255,7 +292,7 @@ mod tests {
         let ctx = ForwardContext::new(
             "2.0.0".to_string(),
             unknown,
-            true,
+            VersionStanding::Newer,
             "version".to_string(),
             "data".to_string(),
             false,
@@ -264,6 +301,7 @@ mod tests {
 
         assert_eq!(forwardable.original_version(), "2.0.0");
         assert!(forwardable.was_lossy());
+        assert_eq!(forwardable.version_standing(), Some(VersionStanding::Newer));
         assert_eq!(forwardable.unknown_fields().len(), 1);
         assert!(forwardable.unknown_fields().contains_key("new_field"));
     }
@@ -277,7 +315,7 @@ mod tests {
         let ctx = ForwardContext::new(
             "1.0.0".to_string(),
             serde_json::Map::new(),
-            false,
+            VersionStanding::Registered,
             "version".to_string(),
             "data".to_string(),
             false,
@@ -297,7 +335,7 @@ mod tests {
         let ctx = ForwardContext::new(
             "2.0.0".to_string(),
             serde_json::Map::new(),
-            true,
+            VersionStanding::Newer,
             "version".to_string(),
             "data".to_string(),
             false,
@@ -321,5 +359,7 @@ mod tests {
         // Deserialized without load_forward has empty context
         assert_eq!(forwardable.original_version(), "");
         assert!(!forwardable.was_lossy());
+        // Not loaded through a Migrator, so no version was compared with a path
+        assert_eq!(forwardable.version_standing(), None);
     }
 }

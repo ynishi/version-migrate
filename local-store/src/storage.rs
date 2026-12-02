@@ -8,8 +8,7 @@ use crate::atomic_io;
 use crate::errors::{IoOperationKind, StoreError};
 use crate::format_convert::json_to_toml;
 use serde_json::Value as JsonValue;
-use std::fs::{self, File};
-use std::io::Write as IoWrite;
+use std::fs;
 use std::path::{Path, PathBuf};
 
 /// File format strategy for storage operations.
@@ -178,59 +177,12 @@ impl FileStorage {
     ///
     /// Creates parent directories as needed, writes to a temp file, syncs,
     /// then renames atomically (with retry according to `strategy.atomic_write`).
+    ///
+    /// On Unix, an existing file keeps its permission bits (`mode & 0o777`)
+    /// across the rewrite. See [`atomic_io::write_atomic`] for the details and
+    /// limitations.
     pub fn write_string(&self, content: &str) -> Result<(), StoreError> {
-        // Ensure parent directory exists.
-        if let Some(parent) = self.path.parent() {
-            if !parent.as_os_str().is_empty() && !parent.exists() {
-                fs::create_dir_all(parent).map_err(|e| StoreError::IoError {
-                    operation: IoOperationKind::CreateDir,
-                    path: parent.display().to_string(),
-                    context: Some("parent directory".to_string()),
-                    error: e.to_string(),
-                })?;
-            }
-        }
-
-        let tmp_path = atomic_io::get_temp_path(&self.path)?;
-
-        let mut tmp_file = File::create(&tmp_path).map_err(|e| StoreError::IoError {
-            operation: IoOperationKind::Create,
-            path: tmp_path.display().to_string(),
-            context: Some("temporary file".to_string()),
-            error: e.to_string(),
-        })?;
-
-        tmp_file
-            .write_all(content.as_bytes())
-            .map_err(|e| StoreError::IoError {
-                operation: IoOperationKind::Write,
-                path: tmp_path.display().to_string(),
-                context: Some("temporary file".to_string()),
-                error: e.to_string(),
-            })?;
-
-        tmp_file.sync_all().map_err(|e| StoreError::IoError {
-            operation: IoOperationKind::Sync,
-            path: tmp_path.display().to_string(),
-            context: Some("temporary file".to_string()),
-            error: e.to_string(),
-        })?;
-
-        drop(tmp_file);
-
-        atomic_io::atomic_rename(
-            &tmp_path,
-            &self.path,
-            self.strategy.atomic_write.retry_count,
-        )?;
-
-        atomic_io::sync_parent_dir(&self.path)?;
-
-        if self.strategy.atomic_write.cleanup_tmp_files {
-            let _ = atomic_io::cleanup_temp_files(&self.path);
-        }
-
-        Ok(())
+        atomic_io::write_atomic(&self.path, content.as_bytes(), &self.strategy.atomic_write)
     }
 
     /// Returns a reference to the storage file path.
@@ -407,6 +359,23 @@ mod tests {
             })
             .collect();
         assert_eq!(tmp_files.len(), 0, "no temp files should remain");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_write_string_keeps_the_mode_of_an_existing_file() {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("secret.toml");
+        fs::write(&path, "token = \"old\"\n").unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+
+        let storage = FileStorage::new(path.clone(), FileStorageStrategy::default()).unwrap();
+        storage.write_string("token = \"new\"\n").unwrap();
+
+        assert_eq!(fs::read_to_string(&path).unwrap(), "token = \"new\"\n");
+        assert_eq!(fs::metadata(&path).unwrap().mode() & 0o777, 0o600);
     }
 
     // -----------------------------------------------------------------------

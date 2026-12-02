@@ -17,8 +17,7 @@ use crate::{
 };
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine;
-use std::fs::{self, File};
-use std::io::Write as IoWrite;
+use std::fs;
 use std::path::{Path, PathBuf};
 
 // Re-export shared types from storage module so callers can use them from
@@ -536,6 +535,9 @@ impl DirStorage {
 
     /// Write `content` to `path` atomically (tmp file + fsync + rename).
     ///
+    /// On Unix, an existing file keeps its permission bits (`mode & 0o777`).
+    /// See [`atomic_io::write_atomic`].
+    ///
     /// # Arguments
     ///
     /// * `path` - Final target path.
@@ -545,54 +547,7 @@ impl DirStorage {
     ///
     /// `StoreError::IoError` if any step (create / write / sync / rename) fails.
     fn atomic_write(&self, path: &Path, content: &str) -> Result<(), StoreError> {
-        // Ensure parent directory exists.
-        if let Some(parent) = path.parent() {
-            if !parent.exists() {
-                fs::create_dir_all(parent).map_err(|e| StoreError::IoError {
-                    operation: IoOperationKind::CreateDir,
-                    path: parent.display().to_string(),
-                    context: Some("parent directory".to_string()),
-                    error: e.to_string(),
-                })?;
-            }
-        }
-
-        let tmp_path = atomic_io::get_temp_path(path)?;
-
-        let mut tmp_file = File::create(&tmp_path).map_err(|e| StoreError::IoError {
-            operation: IoOperationKind::Create,
-            path: tmp_path.display().to_string(),
-            context: Some("temporary file".to_string()),
-            error: e.to_string(),
-        })?;
-
-        tmp_file
-            .write_all(content.as_bytes())
-            .map_err(|e| StoreError::IoError {
-                operation: IoOperationKind::Write,
-                path: tmp_path.display().to_string(),
-                context: Some("temporary file".to_string()),
-                error: e.to_string(),
-            })?;
-
-        tmp_file.sync_all().map_err(|e| StoreError::IoError {
-            operation: IoOperationKind::Sync,
-            path: tmp_path.display().to_string(),
-            context: Some("temporary file".to_string()),
-            error: e.to_string(),
-        })?;
-
-        drop(tmp_file);
-
-        atomic_io::atomic_rename(&tmp_path, path, self.strategy.atomic_write.retry_count)?;
-
-        atomic_io::sync_parent_dir(path)?;
-
-        if self.strategy.atomic_write.cleanup_tmp_files {
-            let _ = atomic_io::cleanup_temp_files(path);
-        }
-
-        Ok(())
+        atomic_io::write_atomic(path, content.as_bytes(), &self.strategy.atomic_write)
     }
 }
 
@@ -614,7 +569,6 @@ mod async_impl {
     use base64::engine::general_purpose::URL_SAFE_NO_PAD;
     use base64::Engine;
     use std::path::{Path, PathBuf};
-    use tokio::io::AsyncWriteExt;
 
     /// Async version of [`DirStorage`](super::DirStorage).
     ///
@@ -948,65 +902,13 @@ mod async_impl {
             Ok(Some(id))
         }
 
+        /// Write `content` to `path` atomically (async).
+        ///
+        /// On Unix, an existing file keeps its permission bits (`mode & 0o777`).
+        /// See [`atomic_io::async_io::write_atomic`].
         async fn atomic_write(&self, path: &Path, content: &str) -> Result<(), StoreError> {
-            if let Some(parent) = path.parent() {
-                if !tokio::fs::try_exists(parent).await.unwrap_or(false) {
-                    tokio::fs::create_dir_all(parent)
-                        .await
-                        .map_err(|e| StoreError::IoError {
-                            operation: IoOperationKind::CreateDir,
-                            path: parent.display().to_string(),
-                            context: Some("parent directory (async)".to_string()),
-                            error: e.to_string(),
-                        })?;
-                }
-            }
-
-            let tmp_path = atomic_io::get_temp_path(path)?;
-
-            let mut tmp_file =
-                tokio::fs::File::create(&tmp_path)
-                    .await
-                    .map_err(|e| StoreError::IoError {
-                        operation: IoOperationKind::Create,
-                        path: tmp_path.display().to_string(),
-                        context: Some("temporary file (async)".to_string()),
-                        error: e.to_string(),
-                    })?;
-
-            tmp_file
-                .write_all(content.as_bytes())
+            atomic_io::async_io::write_atomic(path, content.as_bytes(), &self.strategy.atomic_write)
                 .await
-                .map_err(|e| StoreError::IoError {
-                    operation: IoOperationKind::Write,
-                    path: tmp_path.display().to_string(),
-                    context: Some("temporary file (async)".to_string()),
-                    error: e.to_string(),
-                })?;
-
-            tmp_file.sync_all().await.map_err(|e| StoreError::IoError {
-                operation: IoOperationKind::Sync,
-                path: tmp_path.display().to_string(),
-                context: Some("temporary file (async)".to_string()),
-                error: e.to_string(),
-            })?;
-
-            drop(tmp_file);
-
-            atomic_io::async_io::atomic_rename(
-                &tmp_path,
-                path,
-                self.strategy.atomic_write.retry_count,
-            )
-            .await?;
-
-            atomic_io::async_io::sync_parent_dir(path).await?;
-
-            if self.strategy.atomic_write.cleanup_tmp_files {
-                let _ = atomic_io::async_io::cleanup_temp_files(path).await;
-            }
-
-            Ok(())
         }
     }
 
@@ -1058,6 +960,40 @@ mod async_impl {
                 .await
                 .expect("load_raw_string should succeed");
             assert_eq!(content, r#"{"value":42}"#);
+        }
+
+        /// Overwriting an entry keeps the permission bits of the existing file.
+        #[cfg(unix)]
+        #[tokio::test]
+        async fn test_async_save_raw_string_keeps_the_mode_of_an_existing_file() {
+            use std::os::unix::fs::{MetadataExt, PermissionsExt};
+
+            let tmp = TempDir::new().unwrap();
+            let paths = make_paths(&tmp);
+            let storage = AsyncDirStorage::new(paths, "items", DirStorageStrategy::default())
+                .await
+                .unwrap();
+            storage
+                .save_raw_string("item", "item-1", "old")
+                .await
+                .expect("save ok");
+            let file = storage
+                .base_path()
+                .read_dir()
+                .unwrap()
+                .flatten()
+                .map(|e| e.path())
+                .next()
+                .expect("one stored file");
+            std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o600)).unwrap();
+
+            storage
+                .save_raw_string("item", "item-1", "new")
+                .await
+                .expect("save ok");
+
+            assert_eq!(storage.load_raw_string("item-1").await.unwrap(), "new");
+            assert_eq!(std::fs::metadata(&file).unwrap().mode() & 0o777, 0o600);
         }
 
         /// T2: load_raw_string on missing id returns IoError.
@@ -1131,6 +1067,37 @@ mod tests {
             .expect("save ok");
         let content = storage.load_raw_string("item-1").expect("load ok");
         assert_eq!(content, r#"{"value":99}"#);
+    }
+
+    /// Overwriting an entry keeps the permission bits of the existing file.
+    #[cfg(unix)]
+    #[test]
+    fn test_save_raw_string_keeps_the_mode_of_an_existing_file() {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+
+        let tmp = TempDir::new().unwrap();
+        let paths = make_paths(&tmp);
+        let storage =
+            DirStorage::new(paths, "items", DirStorageStrategy::default()).expect("new ok");
+        storage
+            .save_raw_string("item", "item-1", "old")
+            .expect("save ok");
+        let file = storage
+            .base_path()
+            .read_dir()
+            .unwrap()
+            .flatten()
+            .map(|e| e.path())
+            .next()
+            .expect("one stored file");
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o600)).unwrap();
+
+        storage
+            .save_raw_string("item", "item-1", "new")
+            .expect("save ok");
+
+        assert_eq!(storage.load_raw_string("item-1").unwrap(), "new");
+        assert_eq!(std::fs::metadata(&file).unwrap().mode() & 0o777, 0o600);
     }
 
     /// T1-c: list_ids returns all stored IDs and excludes tmp files.

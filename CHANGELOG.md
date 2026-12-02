@@ -8,16 +8,35 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- `version-migrate`: `UnregisteredVersionPolicy` and the setting methods `MigratorBuilder::unregistered_version_policy` and `Migrator::with_unregistered_version_policy` (the latter for migrators made with `Migrator::new()` or `migrator!`). `UnregisteredVersionPolicy::Reject` returns `MigrationError::MigrationPathNotDefined { entity, version }` for data whose version the migration path does not accept, which is the behaviour of 0.23 (issue #2).
+- `version-migrate`: `VersionStanding` (`Registered` / `Newer` / `Unregistered`), `Migrator::version_standing(entity, version)` to tell a version written by a newer program from an old, in-between or mistyped one, and `Forwardable::version_standing()` / `ForwardContext::version_standing()` (`None` for a value that was deserialized with serde directly instead of loaded through a `Migrator`).
+- `version-migrate`: a dependency on `log`. The warning below is emitted with `log::warn!`; nothing is printed unless the application installs a logger.
+- `local-store`: `atomic_io::write_atomic` and `atomic_io::async_io::write_atomic`, the whole atomic write procedure in one place, and `IoOperationKind::SetPermissions`.
 
 ### Changed
+- `version-migrate`: by default, loading data whose version is not accepted now logs a warning and reads the data exactly as before (with the latest registered type; in `load_with_fallback`, a version field that is not a string is read from the first version). The warning is logged at `warn` level once per registered entity per `Migrator` instance (registering the entity again starts over); every later occurrence for that entity, with any version through any entry point, is logged at `debug` level. This is once per entity, not once per entity and version. A program that builds a new `Migrator` for every load gets the warning on every load, and a first report from a `load_forward*` call uses up the `warn` for a later `load*` call on the same entity.
+- `version-migrate`: what is "not accepted" depends on the entry point.
+  - `load`, `load_from`, `load_flat`, `load_flat_from`, `load_with_fallback`, `load_from_with_fallback`, `load_vec*`, `ConfigMigrator::query` and the storage types built on them: a version string that is not registered, including one newer than the latest registered version.
+  - `load_forward`, `load_forward_flat`: a version that is neither registered nor newer than the latest registered version (older, in between, not semver). A newer version (parses as semver, higher SemVer precedence) is read with the latest registered type without a warning, as before.
+  - `load_with_fallback`, `load_from_with_fallback`: also a version field that is present but is not a string. Data with no version field is still read from the first version and never warns.
+- `version-migrate`: the path registration now compares versions by SemVer precedence in one place (shared with the "newer" check above); the `semver` requirement is raised to 1.0.27. A path whose adjacent versions differ only in build metadata (`1.0.0+1` then `1.0.0+2`) is still accepted when the build metadata increases, as in 0.21, and now logs a warning at registration; it becomes `InvalidVersionOrder` in 0.23.
+- `version-migrate`: `MigrationPathNotDefined` now has a documented meaning and is returned by the cases above; its documentation explains how to use `Migrator::version_standing` on it.
+- `local-store`: `FileStorage::write_string`, `DirStorage` and `AsyncDirStorage` writes delegate to `atomic_io::write_atomic`. The temporary file is created exclusively (an existing path is never opened; the next temporary name is tried, up to 16 times), and is removed when a step before the rename fails (it was left behind before).
+- `local-store`: on Unix, overwriting a file whose permission bits cannot be set on the temporary file (a file system that refuses chmod) now fails with `IoOperationKind::SetPermissions`; it succeeded before, with the default mode.
 
 ### Deprecated
+- `UnregisteredVersionPolicy::Warn` (the default). In 0.23, data whose version is not accepted (see Changed for the entry points) fails with `MigrationError::MigrationPathNotDefined`, `UnregisteredVersionPolicy::Warn` is removed, and the equal-precedence registration above becomes an error. To read data written by a newer version, use `load_forward`; to try the 0.23 behaviour now, set `UnregisteredVersionPolicy::Reject`.
+- In 0.23, `load_with_fallback` returns `MigrationPathNotDefined` (with the JSON text of the value as `version`) for a version field that is not a string. Data without a version field is still read from the first version. This also applies to unversioned legacy data that has its own field with the same name as the version key holding a non-string value (for example `{"version": 3, "name": "x"}`): 0.21 read it as the first version; from 0.23 it is an error, so use a different version key (`with_keys`) for such data.
+- A path whose latest registered version is not semver (only possible for a path with a single version) has no newer versions, so `load_forward` also treats every unregistered version of such a path as not accepted: it warns in 0.22 and fails in 0.23.
 
 ### Removed
 
 ### Fixed
+- `version-migrate`: the documentation of `save_domain` / `save_domain_flat` said `MigrationPathNotDefined` is returned for an entity without save support; it is `EntityNotFound`.
+- `local-store`: a temporary file left behind by a write that failed between creating it and renaming it is now removed. If it cannot be removed, that is added to the `context` of the returned error.
 
 ### Security
+- `local-store`: atomic writes did not carry over the permission bits of the file they replaced. `FileStorage::write_string`, `DirStorage` and `AsyncDirStorage` rewrote a file by creating a new temporary file with the default mode of the process umask and renaming it into place, so a file with restricted permissions could end up with wider ones after a rewrite. For example, a `0600` configuration file could become `0644`, readable by other users. From 0.22, an existing file's permission bits (`mode & 0o777`) are set on the temporary file before any content is written (Unix; new files still get the default mode). setuid, setgid and sticky bits, owner, group, ACLs and extended attributes are not carried over. Files that were already rewritten by an earlier release keep the mode they were given then; check the permissions of files that should be private and tighten them if needed.
 
 ## [0.21.0] - 2026-07-17
 

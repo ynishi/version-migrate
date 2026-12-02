@@ -158,6 +158,13 @@ impl DirStorage {
     /// 2. Deserialises to `serde_json::Value` (converting from TOML if needed).
     /// 3. Applies schema migration via `migrator.load_flat_from`.
     ///
+    /// # Unregistered versions
+    ///
+    /// A version string that is not one of the registered versions (one newer than the latest
+    /// registered version included) is, by default, read with the latest registered type and
+    /// logged as a warning. With `UnregisteredVersionPolicy::Reject` on the `Migrator`, and
+    /// always from 0.23, the load returns `MigrationError::MigrationPathNotDefined`.
+    ///
     /// # Errors
     ///
     /// Returns `MigrationError` if the file is missing, parsing fails, or
@@ -210,6 +217,13 @@ impl DirStorage {
     /// # Returns
     ///
     /// A `Vec<(id, entity)>` of all stored entities, ordered by ID.
+    ///
+    /// # Unregistered versions
+    ///
+    /// Each entity is loaded as by `load`: a version string that is not one of the registered
+    /// versions is, by default, read with the latest registered type and logged as a warning;
+    /// with `UnregisteredVersionPolicy::Reject` on the `Migrator`, and always from 0.23, the
+    /// first such entity fails the whole call with `MigrationError::MigrationPathNotDefined`.
     ///
     /// # Errors
     ///
@@ -387,6 +401,14 @@ mod async_impl {
         /// Reads the raw string, deserialises to `serde_json::Value`, and migrates
         /// to the target domain type.
         ///
+        /// # Unregistered versions
+        ///
+        /// A version string that is not one of the registered versions (one newer than the
+        /// latest registered version included) is, by default, read with the latest registered
+        /// type and logged as a warning. With `UnregisteredVersionPolicy::Reject` on the
+        /// `Migrator`, and always from 0.23, the load returns
+        /// `MigrationError::MigrationPathNotDefined`.
+        ///
         /// # Errors
         ///
         /// Returns `MigrationError` if the file is not found, deserialisation fails,
@@ -421,6 +443,14 @@ mod async_impl {
         }
 
         /// Load all entities from the storage directory (async).
+        ///
+        /// # Unregistered versions
+        ///
+        /// Each entity is loaded as by `load`: a version string that is not one of the
+        /// registered versions is, by default, read with the latest registered type and logged
+        /// as a warning; with `UnregisteredVersionPolicy::Reject` on the `Migrator`, and
+        /// always from 0.23, the first such entity fails the whole call with
+        /// `MigrationError::MigrationPathNotDefined`.
         ///
         /// # Errors
         ///

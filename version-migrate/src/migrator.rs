@@ -8,6 +8,10 @@ use serde::Serialize;
 use std::collections::HashMap;
 use std::marker::PhantomData;
 
+mod path;
+
+use path::{Classified, EntityMigrationPath, PathDraft, PathParts, PlannedRun};
+
 type MigrationFn =
     Box<dyn Fn(serde_json::Value) -> Result<serde_json::Value, MigrationError> + Send + Sync>;
 
@@ -17,19 +21,114 @@ type DomainSaveFn =
 type DomainSaveFlatFn =
     Box<dyn Fn(serde_json::Value, &str) -> Result<String, MigrationError> + Send + Sync>;
 
-/// A registered migration path for a specific entity type.
-struct EntityMigrationPath {
-    /// Maps version -> migration function to next version
-    steps: HashMap<String, MigrationFn>,
-    /// The final conversion to domain model
-    finalize:
-        Box<dyn Fn(serde_json::Value) -> Result<serde_json::Value, MigrationError> + Send + Sync>,
-    /// Ordered list of versions in the migration path
-    versions: Vec<String>,
-    /// The key name for version field in serialized data
-    version_key: String,
-    /// The key name for data field in serialized data
-    data_key: String,
+/// How a version string found in data relates to a registered migration path.
+///
+/// Returned by [`Migrator::version_standing`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum VersionStanding {
+    /// One of the registered versions.
+    Registered,
+    /// Parses as semver and has higher precedence than the latest registered version.
+    ///
+    /// Never produced for a path whose latest registered version is not semver (only possible
+    /// for a path with a single version); such a path classifies every other version as
+    /// `Unregistered`.
+    Newer,
+    /// Anything else: older, in between, or not semver.
+    Unregistered,
+}
+
+/// How `Migrator` treats data whose version it does not accept.
+///
+/// "Not accepted" means:
+/// - in `load`, `load_flat`, `load_with_fallback` and their variants: a version string that is
+///   not one of the registered versions (newer ones included);
+/// - in `load_forward*`: a version string that is neither registered nor newer than the latest
+///   registered version (older, in between, not semver);
+/// - in `load_with_fallback`: a version field that is present but is not a string.
+///
+/// Not covered by this policy (same under every setting, never warns):
+/// - `load_forward*` reading a version newer than the latest registered one (read with the
+///   latest registered type);
+/// - `load_with_fallback` reading data that has no version field (read as the first version).
+///
+/// "Newer" requires the latest registered version to be semver. A path whose latest registered
+/// version is not semver (only possible for a path with a single version) has no newer
+/// versions: in `load_forward*` every unregistered version of such a path is covered by this
+/// policy.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum UnregisteredVersionPolicy {
+    /// Return `MigrationError::MigrationPathNotDefined`. The only behaviour from 0.23.
+    Reject,
+    /// Accept the data as 0.21 did and log a warning. How it is read is unchanged from 0.21:
+    /// a version string that is not registered is read with the latest registered type;
+    /// in `load_with_fallback`, a version field that is not a string is read as the first version.
+    ///
+    /// The warning is logged at `warn` level once per registered entity per `Migrator` instance
+    /// (registering the entity again starts over); later
+    /// occurrences for that entity (any version, any entry point) are logged at `debug` level.
+    /// A program that builds a new `Migrator` for every load gets the warning on every load.
+    #[deprecated(
+        since = "0.22.0",
+        note = "unregistered versions become an error in 0.23; use `load_forward` for newer versions"
+    )]
+    Warn,
+}
+
+impl Default for UnregisteredVersionPolicy {
+    #[allow(deprecated)]
+    fn default() -> Self {
+        Self::Warn
+    }
+}
+
+/// The version information found in data loaded through an exact entry point.
+///
+/// Only a record of what the data holds; how each case is read is decided in
+/// `Migrator::plan_exact`.
+enum DataVersion<'a> {
+    /// The version field holds a string.
+    Declared(&'a str),
+    /// The version field is present but is not a string (number, null, object, ...).
+    NotAString(&'a serde_json::Value),
+    /// There is no version field.
+    Absent,
+}
+
+/// Which family of entry point is loading a declared version.
+#[derive(Clone, Copy)]
+enum LoadKind {
+    Exact,
+    Forward,
+}
+
+/// A version the path does not register, as found in data. Input of
+/// `Migrator::tolerate_unregistered`.
+enum Unaccepted<'a> {
+    Newer(&'a str),
+    Unregistered(&'a str),
+    NotAString(&'a serde_json::Value),
+}
+
+impl Unaccepted<'_> {
+    /// The version as shown in errors and warnings: the string itself, or the JSON text of a
+    /// value that is not a string.
+    fn display_version(&self) -> String {
+        match self {
+            Self::Newer(version) | Self::Unregistered(version) => (*version).to_string(),
+            Self::NotAString(value) => value.to_string(),
+        }
+    }
+
+    fn describe(&self) -> &'static str {
+        match self {
+            Self::Newer(_) => "newer than the latest registered version",
+            Self::Unregistered(_) => "not a registered version",
+            Self::NotAString(_) => "version field is not a string",
+        }
+    }
 }
 
 /// Type-erased functions for saving domain entities by entity name
@@ -44,6 +143,7 @@ pub struct Migrator {
     default_version_key: Option<String>,
     default_data_key: Option<String>,
     domain_savers: HashMap<String, DomainSavers>,
+    unregistered_version_policy: UnregisteredVersionPolicy,
 }
 
 impl Migrator {
@@ -54,7 +154,24 @@ impl Migrator {
             default_version_key: None,
             default_data_key: None,
             domain_savers: HashMap::new(),
+            unregistered_version_policy: UnregisteredVersionPolicy::default(),
         }
+    }
+
+    /// Sets how data with an unregistered version is treated.
+    ///
+    /// Meant for migrators created with `Migrator::new()` or the `migrator!` macro, which
+    /// have no builder to configure. See [`UnregisteredVersionPolicy`].
+    ///
+    /// # Example
+    ///
+    /// ```ignore
+    /// let migrator = migrator!("task" => [TaskV1, TaskV2, TaskEntity])?
+    ///     .with_unregistered_version_policy(UnregisteredVersionPolicy::Reject);
+    /// ```
+    pub fn with_unregistered_version_policy(mut self, policy: UnregisteredVersionPolicy) -> Self {
+        self.unregistered_version_policy = policy;
+        self
     }
 
     /// Gets the latest version for a given entity.
@@ -65,8 +182,35 @@ impl Migrator {
     pub fn get_latest_version(&self, entity: &str) -> Option<&str> {
         self.paths
             .get(entity)
-            .and_then(|path| path.versions.last())
-            .map(|v| v.as_str())
+            .and_then(|path| path.latest_version())
+    }
+
+    /// Classifies a version string against the migration path registered for an entity.
+    ///
+    /// This is the way to tell apart the two reasons a load can be refused with
+    /// `MigrationError::MigrationPathNotDefined`: pass the entity and version carried by the
+    /// error. A version that is [`VersionStanding::Newer`] comes from a newer writer and can
+    /// be read with `load_forward`; [`VersionStanding::Unregistered`] is an old, in-between or
+    /// malformed version (for example a typo).
+    ///
+    /// The one error that does not come from a version string is the `load_with_fallback`
+    /// refusal of a version field that is not a string: its `version` is the JSON text of the
+    /// value, which is not a version string to classify.
+    ///
+    /// # Errors
+    ///
+    /// Returns `MigrationError::EntityNotFound` if the entity is not registered.
+    pub fn version_standing(
+        &self,
+        entity: &str,
+        version: &str,
+    ) -> Result<VersionStanding, MigrationError> {
+        let path = self
+            .paths
+            .get(entity)
+            .ok_or_else(|| MigrationError::EntityNotFound(entity.to_string()))?;
+
+        Ok(path.classify(version).standing())
     }
 
     /// Creates a builder for configuring the migrator.
@@ -98,27 +242,20 @@ impl Migrator {
     ///
     /// Returns an error if validation fails.
     pub fn register<D>(&mut self, path: MigrationPath<D>) -> Result<(), MigrationError> {
-        Self::validate_migration_path(&path.entity, &path.versions)?;
-
         // Resolve key priority: Path custom > Migrator default > EntityPath (trait constants)
         let version_key = path
             .custom_version_key
             .or_else(|| self.default_version_key.clone())
-            .unwrap_or_else(|| path.inner.version_key.clone());
+            .unwrap_or_else(|| path.inner.default_version_key().to_string());
 
         let data_key = path
             .custom_data_key
             .or_else(|| self.default_data_key.clone())
-            .unwrap_or_else(|| path.inner.data_key.clone());
+            .unwrap_or_else(|| path.inner.default_data_key().to_string());
 
         let entity_name = path.entity.clone();
-        let final_path = EntityMigrationPath {
-            steps: path.inner.steps,
-            finalize: path.inner.finalize,
-            versions: path.versions,
-            version_key,
-            data_key,
-        };
+        let final_path =
+            EntityMigrationPath::register(&path.entity, path.inner, version_key, data_key)?;
 
         self.paths.insert(path.entity, final_path);
 
@@ -136,61 +273,93 @@ impl Migrator {
         Ok(())
     }
 
-    /// Validates a migration path for correctness.
-    fn validate_migration_path(entity: &str, versions: &[String]) -> Result<(), MigrationError> {
-        // Check for circular paths
-        Self::check_circular_path(entity, versions)?;
+    /// Decides whether a version declared by data is accepted by an entry point of the given
+    /// kind, and returns where its run starts.
+    ///
+    /// A version the entry point does not accept is handed to `tolerate_unregistered`, which is
+    /// the only place the policy is applied. A newer version is accepted without question by
+    /// the forward entry points, which exist to read it.
+    fn admit<'p>(
+        &self,
+        entity: &str,
+        path: &'p EntityMigrationPath,
+        version: &str,
+        kind: LoadKind,
+    ) -> Result<Classified<'p>, MigrationError> {
+        let classified = path.classify(version);
 
-        // Check version ordering
-        Self::check_version_ordering(entity, versions)?;
-
-        Ok(())
-    }
-
-    /// Checks if there are any circular dependencies in the migration path.
-    fn check_circular_path(entity: &str, versions: &[String]) -> Result<(), MigrationError> {
-        let mut seen = std::collections::HashSet::new();
-
-        for version in versions {
-            if !seen.insert(version) {
-                // Found a duplicate - circular path detected
-                let path = versions.join(" -> ");
-                return Err(MigrationError::CircularMigrationPath {
-                    entity: entity.to_string(),
-                    path,
-                });
+        match (classified.standing(), kind) {
+            (VersionStanding::Registered, _) | (VersionStanding::Newer, LoadKind::Forward) => {}
+            (VersionStanding::Newer, LoadKind::Exact) => {
+                self.tolerate_unregistered(entity, path, Unaccepted::Newer(version))?;
+            }
+            (VersionStanding::Unregistered, _) => {
+                self.tolerate_unregistered(entity, path, Unaccepted::Unregistered(version))?;
             }
         }
 
-        Ok(())
+        Ok(classified)
     }
 
-    /// Checks if versions are ordered according to semver rules.
-    fn check_version_ordering(entity: &str, versions: &[String]) -> Result<(), MigrationError> {
-        for i in 0..versions.len().saturating_sub(1) {
-            let current = &versions[i];
-            let next = &versions[i + 1];
-
-            // Parse versions
-            let current_ver = semver::Version::parse(current).map_err(|e| {
-                MigrationError::DeserializationError(format!("Invalid semver '{}': {}", current, e))
-            })?;
-
-            let next_ver = semver::Version::parse(next).map_err(|e| {
-                MigrationError::DeserializationError(format!("Invalid semver '{}': {}", next, e))
-            })?;
-
-            // Check that next version is greater than current
-            if next_ver <= current_ver {
-                return Err(MigrationError::InvalidVersionOrder {
-                    entity: entity.to_string(),
-                    from: current.clone(),
-                    to: next.clone(),
-                });
+    /// Applies the unregistered-version policy to something the path does not register.
+    ///
+    /// This is the only place the policy is read. `Ok` means the caller reads the data as it
+    /// did before the policy existed.
+    #[allow(deprecated)]
+    fn tolerate_unregistered(
+        &self,
+        entity: &str,
+        path: &EntityMigrationPath,
+        found: Unaccepted<'_>,
+    ) -> Result<(), MigrationError> {
+        match self.unregistered_version_policy {
+            UnregisteredVersionPolicy::Warn => {
+                // One warning per entity; the rest are debug so a bad file in a loop does not
+                // flood the log.
+                let message = format!(
+                    "entity '{}': version '{}' is not accepted ({}). It is read as before, \
+                     but this is a MigrationPathNotDefined error from 0.23; set \
+                     UnregisteredVersionPolicy::Reject to get the error now. Data written by a \
+                     newer version is read with load_forward.",
+                    entity,
+                    found.display_version(),
+                    found.describe()
+                );
+                if path.first_unregistered_warning() {
+                    log::warn!("{}", message);
+                } else {
+                    log::debug!("{}", message);
+                }
+                Ok(())
             }
+            UnregisteredVersionPolicy::Reject => Err(MigrationError::MigrationPathNotDefined {
+                entity: entity.to_string(),
+                version: found.display_version(),
+            }),
         }
+    }
 
-        Ok(())
+    /// Plans a run for the exact entry points (`load`, `load_flat`, `load_with_fallback`).
+    ///
+    /// Data without a string version is read from the oldest registered version; this is the
+    /// only place that is decided. A version field that is present but not a string is still
+    /// read that way, but it is something the path does not register, so the policy applies.
+    fn plan_exact<'p>(
+        &self,
+        entity: &str,
+        path: &'p EntityMigrationPath,
+        version: DataVersion<'_>,
+    ) -> Result<PlannedRun<'p>, MigrationError> {
+        match version {
+            DataVersion::Declared(version) => Ok(self
+                .admit(entity, path, version, LoadKind::Exact)?
+                .into_run()),
+            DataVersion::NotAString(value) => {
+                self.tolerate_unregistered(entity, path, Unaccepted::NotAString(value))?;
+                Ok(path.from_oldest())
+            }
+            DataVersion::Absent => Ok(path.from_oldest()),
+        }
     }
 
     /// Loads and migrates data from any serde-compatible format.
@@ -213,6 +382,14 @@ impl Migrator {
     /// - The data cannot be converted to the internal format
     /// - The entity is not registered
     /// - A migration step fails
+    ///
+    /// # Unregistered versions
+    ///
+    /// A version string that is not one of the registered versions (one newer than the latest
+    /// registered version included) is, by default, read with the latest registered type and
+    /// logged as a warning. With [`UnregisteredVersionPolicy::Reject`], and always from 0.23,
+    /// it returns `MigrationError::MigrationPathNotDefined`. To read data written by a newer
+    /// version, use `load_forward`; [`Migrator::version_standing`] tells the two cases apart.
     ///
     /// # Example
     ///
@@ -244,8 +421,8 @@ impl Migrator {
             .get(entity)
             .ok_or_else(|| MigrationError::EntityNotFound(entity.to_string()))?;
 
-        let version_key = &path.version_key;
-        let data_key = &path.data_key;
+        let version_key = path.version_key();
+        let data_key = path.data_key();
 
         // Extract version and data using custom keys
         let obj = value.as_object().ok_or_else(|| {
@@ -254,7 +431,7 @@ impl Migrator {
             )
         })?;
 
-        let current_version = obj
+        let declared_version = obj
             .get(version_key)
             .and_then(|v| v.as_str())
             .ok_or_else(|| {
@@ -262,35 +439,17 @@ impl Migrator {
                     "Missing or invalid '{}' field",
                     version_key
                 ))
-            })?
-            .to_string();
+            })?;
 
-        let mut current_data = obj
+        let current_data = obj
             .get(data_key)
             .ok_or_else(|| {
                 MigrationError::DeserializationError(format!("Missing '{}' field", data_key))
             })?
             .clone();
 
-        let mut current_version = current_version;
-
-        // Apply migration steps until we reach a version with no further steps
-        while let Some(migrate_fn) = path.steps.get(&current_version) {
-            // Migration function returns raw value, no wrapping
-            current_data = migrate_fn(current_data.clone())?;
-
-            // Update version to the next step
-            // Find the next version in the path
-            match path.versions.iter().position(|v| v == &current_version) {
-                Some(idx) if idx + 1 < path.versions.len() => {
-                    current_version = path.versions[idx + 1].clone();
-                }
-                _ => break,
-            }
-        }
-
-        // Finalize into domain model
-        let domain_value = (path.finalize)(current_data)?;
+        let run = self.plan_exact(entity, path, DataVersion::Declared(declared_version))?;
+        let domain_value = run.execute(current_data)?;
 
         serde_json::from_value(domain_value).map_err(|e| {
             MigrationError::DeserializationError(format!("Failed to convert to domain: {}", e))
@@ -317,6 +476,14 @@ impl Migrator {
     /// - The JSON cannot be parsed
     /// - The entity is not registered
     /// - A migration step fails
+    ///
+    /// # Unregistered versions
+    ///
+    /// A version string that is not one of the registered versions (one newer than the latest
+    /// registered version included) is, by default, read with the latest registered type and
+    /// logged as a warning. With [`UnregisteredVersionPolicy::Reject`], and always from 0.23,
+    /// it returns `MigrationError::MigrationPathNotDefined`. To read data written by a newer
+    /// version, use `load_forward`; [`Migrator::version_standing`] tells the two cases apart.
     ///
     /// # Example
     ///
@@ -352,6 +519,20 @@ impl Migrator {
     /// - The entity is not registered
     /// - A migration step fails
     ///
+    /// # Unregistered versions
+    ///
+    /// Data with no version field is read from the first registered version under every
+    /// setting; that is not an unregistered version.
+    ///
+    /// A version string that is not one of the registered versions (one newer than the latest
+    /// registered version included) is, by default, read with the latest registered type and
+    /// logged as a warning. A version field that is present but is not a string is, by
+    /// default, read from the first registered version as before and logged as a warning.
+    /// With [`UnregisteredVersionPolicy::Reject`], and always from 0.23, both return
+    /// `MigrationError::MigrationPathNotDefined`; for a field that is not a string its
+    /// `version` is the JSON text of the value, which [`Migrator::version_standing`] cannot
+    /// classify. To read data written by a newer version, use `load_forward`.
+    ///
     /// # Example
     ///
     /// ```ignore
@@ -382,68 +563,41 @@ impl Migrator {
             .get(entity)
             .ok_or_else(|| MigrationError::EntityNotFound(entity.to_string()))?;
 
-        let version_key = &path.version_key;
-        let data_key = &path.data_key;
+        let version_key = path.version_key();
+        let data_key = path.data_key();
 
-        // Try to extract version and data using custom keys
-        let (current_version, current_data) = if let Some(obj) = value.as_object() {
-            if let Some(version_value) = obj.get(version_key) {
-                if let Some(version_str) = version_value.as_str() {
-                    // Versioned data format
-                    let data = obj
-                        .get(data_key)
-                        .ok_or_else(|| {
-                            MigrationError::DeserializationError(format!(
-                                "Missing '{}' field",
-                                data_key
-                            ))
-                        })?
-                        .clone();
-                    (version_str.to_string(), data)
-                } else {
-                    // Version field exists but is not a string - fallback to first version
-                    if path.versions.is_empty() {
-                        return Err(MigrationError::DeserializationError(
-                            "No migration versions defined for fallback".to_string(),
-                        ));
-                    }
-                    (path.versions[0].clone(), value)
-                }
-            } else {
-                // No version field - fallback to first version
-                if path.versions.is_empty() {
-                    return Err(MigrationError::DeserializationError(
-                        "No migration versions defined for fallback".to_string(),
-                    ));
-                }
-                (path.versions[0].clone(), value)
-            }
-        } else {
-            return Err(MigrationError::DeserializationError(
+        let obj = value.as_object().ok_or_else(|| {
+            MigrationError::DeserializationError(
                 "Expected object format for versioned data".to_string(),
-            ));
-        };
+            )
+        })?;
 
-        let mut current_version = current_version;
-        let mut current_data = current_data;
-
-        // Apply migration steps until we reach a version with no further steps
-        while let Some(migrate_fn) = path.steps.get(&current_version) {
-            // Migration function returns raw value, no wrapping
-            current_data = migrate_fn(current_data.clone())?;
-
-            // Update version to the next step
-            // Find the next version in the path
-            match path.versions.iter().position(|v| v == &current_version) {
-                Some(idx) if idx + 1 < path.versions.len() => {
-                    current_version = path.versions[idx + 1].clone();
-                }
-                _ => break,
+        // Record what the data holds; `plan_exact` decides how each case is read.
+        // Only a declared version has a separate data field. Without a string version the
+        // whole value is the data.
+        let (run, declared_data) = match obj.get(version_key) {
+            Some(serde_json::Value::String(declared_version)) => {
+                let data = obj
+                    .get(data_key)
+                    .ok_or_else(|| {
+                        MigrationError::DeserializationError(format!(
+                            "Missing '{}' field",
+                            data_key
+                        ))
+                    })?
+                    .clone();
+                let run = self.plan_exact(entity, path, DataVersion::Declared(declared_version))?;
+                (run, Some(data))
             }
-        }
+            Some(other) => {
+                let run = self.plan_exact(entity, path, DataVersion::NotAString(other))?;
+                (run, None)
+            }
+            None => (self.plan_exact(entity, path, DataVersion::Absent)?, None),
+        };
+        let current_data = declared_data.unwrap_or(value);
 
-        // Finalize into domain model
-        let domain_value = (path.finalize)(current_data)?;
+        let domain_value = run.execute(current_data)?;
 
         serde_json::from_value(domain_value).map_err(|e| {
             MigrationError::DeserializationError(format!("Failed to convert to domain: {}", e))
@@ -469,6 +623,20 @@ impl Migrator {
     /// - The JSON cannot be parsed
     /// - The entity is not registered
     /// - A migration step fails
+    ///
+    /// # Unregistered versions
+    ///
+    /// Data with no version field is read from the first registered version under every
+    /// setting; that is not an unregistered version.
+    ///
+    /// A version string that is not one of the registered versions (one newer than the latest
+    /// registered version included) is, by default, read with the latest registered type and
+    /// logged as a warning. A version field that is present but is not a string is, by
+    /// default, read from the first registered version as before and logged as a warning.
+    /// With [`UnregisteredVersionPolicy::Reject`], and always from 0.23, both return
+    /// `MigrationError::MigrationPathNotDefined`; for a field that is not a string its
+    /// `version` is the JSON text of the value, which [`Migrator::version_standing`] cannot
+    /// classify. To read data written by a newer version, use `load_forward`.
     ///
     /// # Example
     ///
@@ -513,6 +681,15 @@ impl Migrator {
     /// - The entity is not registered
     /// - A migration step fails
     ///
+    /// # Unregistered versions
+    ///
+    /// A version string that is not one of the registered versions (one newer than the latest
+    /// registered version included) is, by default, read with the latest registered type and
+    /// logged as a warning. With [`UnregisteredVersionPolicy::Reject`], and always from 0.23,
+    /// it returns `MigrationError::MigrationPathNotDefined`. To read data written by a newer
+    /// version, use `load_forward_flat`; [`Migrator::version_standing`] tells the two cases
+    /// apart.
+    ///
     /// # Example
     ///
     /// ```ignore
@@ -552,6 +729,15 @@ impl Migrator {
     /// - The data format is invalid
     /// - A migration step fails
     ///
+    /// # Unregistered versions
+    ///
+    /// A version string that is not one of the registered versions (one newer than the latest
+    /// registered version included) is, by default, read with the latest registered type and
+    /// logged as a warning. With [`UnregisteredVersionPolicy::Reject`], and always from 0.23,
+    /// it returns `MigrationError::MigrationPathNotDefined`. To read data written by a newer
+    /// version, use `load_forward_flat`; [`Migrator::version_standing`] tells the two cases
+    /// apart.
+    ///
     /// # Example
     ///
     /// ```ignore
@@ -568,7 +754,7 @@ impl Migrator {
             .get(entity)
             .ok_or_else(|| MigrationError::EntityNotFound(entity.to_string()))?;
 
-        let version_key = &path.version_key;
+        let version_key = path.version_key();
 
         // Convert to serde_json::Value for manipulation
         let mut value = serde_json::to_value(value).map_err(|e| {
@@ -582,43 +768,20 @@ impl Migrator {
             )
         })?;
 
-        let current_version = obj
-            .remove(version_key)
-            .ok_or_else(|| {
-                MigrationError::DeserializationError(format!(
-                    "Missing '{}' field in flat format",
-                    version_key
-                ))
-            })?
-            .as_str()
-            .ok_or_else(|| {
-                MigrationError::DeserializationError(format!(
-                    "Invalid '{}' field type",
-                    version_key
-                ))
-            })?
-            .to_string();
+        let version_value = obj.remove(version_key).ok_or_else(|| {
+            MigrationError::DeserializationError(format!(
+                "Missing '{}' field in flat format",
+                version_key
+            ))
+        })?;
+        let declared_version = version_value.as_str().ok_or_else(|| {
+            MigrationError::DeserializationError(format!("Invalid '{}' field type", version_key))
+        })?;
 
-        // Now obj contains only data fields (version has been removed)
-        let mut current_data = serde_json::Value::Object(obj.clone());
-        let mut current_version = current_version;
+        let run = self.plan_exact(entity, path, DataVersion::Declared(declared_version))?;
 
-        // Apply migration steps until we reach a version with no further steps
-        while let Some(migrate_fn) = path.steps.get(&current_version) {
-            // Migration function returns raw value, no wrapping
-            current_data = migrate_fn(current_data.clone())?;
-
-            // Update version to the next step
-            match path.versions.iter().position(|v| v == &current_version) {
-                Some(idx) if idx + 1 < path.versions.len() => {
-                    current_version = path.versions[idx + 1].clone();
-                }
-                _ => break,
-            }
-        }
-
-        // Finalize into domain model
-        let domain_value = (path.finalize)(current_data)?;
+        // The version field has been removed, so what is left is the data fields
+        let domain_value = run.execute(value)?;
 
         serde_json::from_value(domain_value).map_err(|e| {
             MigrationError::DeserializationError(format!("Failed to convert to domain: {}", e))
@@ -754,6 +917,15 @@ impl Migrator {
     /// - The entity is not registered
     /// - Any migration step fails
     ///
+    /// # Unregistered versions
+    ///
+    /// Each element is loaded as by `load_from`: a version string that is not one of the
+    /// registered versions (one newer than the latest registered version included) is, by
+    /// default, read with the latest registered type and logged as a warning. With
+    /// [`UnregisteredVersionPolicy::Reject`], and always from 0.23, loading stops with
+    /// `MigrationError::MigrationPathNotDefined`. To read data written by a newer version, use
+    /// `load_forward`.
+    ///
     /// # Example
     ///
     /// ```ignore
@@ -796,6 +968,15 @@ impl Migrator {
     /// - The entity is not registered
     /// - Any migration step fails
     ///
+    /// # Unregistered versions
+    ///
+    /// Each element is loaded as by `load`: a version string that is not one of the registered
+    /// versions (one newer than the latest registered version included) is, by default, read
+    /// with the latest registered type and logged as a warning. With
+    /// [`UnregisteredVersionPolicy::Reject`], and always from 0.23, loading stops with
+    /// `MigrationError::MigrationPathNotDefined`. To read data written by a newer version, use
+    /// `load_forward`.
+    ///
     /// # Example
     ///
     /// ```ignore
@@ -836,6 +1017,15 @@ impl Migrator {
     /// - The JSON cannot be parsed
     /// - The entity is not registered
     /// - Any migration step fails
+    ///
+    /// # Unregistered versions
+    ///
+    /// Each element is loaded as by `load_flat`: a version string that is not one of the
+    /// registered versions (one newer than the latest registered version included) is, by
+    /// default, read with the latest registered type and logged as a warning. With
+    /// [`UnregisteredVersionPolicy::Reject`], and always from 0.23, loading stops with
+    /// `MigrationError::MigrationPathNotDefined`. To read data written by a newer version, use
+    /// `load_forward_flat`.
     ///
     /// # Example
     ///
@@ -878,6 +1068,15 @@ impl Migrator {
     /// - The entity is not registered
     /// - The data format is invalid
     /// - Any migration step fails
+    ///
+    /// # Unregistered versions
+    ///
+    /// Each element is loaded as by `load_flat_from`: a version string that is not one of the
+    /// registered versions (one newer than the latest registered version included) is, by
+    /// default, read with the latest registered type and logged as a warning. With
+    /// [`UnregisteredVersionPolicy::Reject`], and always from 0.23, loading stops with
+    /// `MigrationError::MigrationPathNotDefined`. To read data written by a newer version, use
+    /// `load_forward_flat`.
     ///
     /// # Example
     ///
@@ -1066,6 +1265,22 @@ impl Migrator {
     /// A `Forwardable<D>` wrapper containing the domain model and context for preserving
     /// unknown fields when saving.
     ///
+    /// # Unregistered versions
+    ///
+    /// A version that parses as semver and has higher precedence than the latest registered
+    /// version is read with the latest registered type under every setting, without a warning.
+    /// Any other version that is not registered (older, in between, not semver) is, by default,
+    /// read with the latest registered type and logged as a warning; with
+    /// [`UnregisteredVersionPolicy::Reject`], and always from 0.23, it returns
+    /// `MigrationError::MigrationPathNotDefined`.
+    ///
+    /// "Newer" can only be judged when the latest registered version is semver. A path with a
+    /// single version that is not semver has no newer versions, so every unregistered version of
+    /// such a path is handled as in the second case.
+    ///
+    /// [`Forwardable::version_standing`] tells how the version of the loaded data related to
+    /// the path.
+    ///
     /// # Example
     ///
     /// ```ignore
@@ -1101,7 +1316,8 @@ impl Migrator {
     /// Loads data with forward compatibility support from flat format.
     ///
     /// Same as `load_forward` but expects flat format where version is at the same
-    /// level as data fields.
+    /// level as data fields. Versions that are not registered are handled as described in
+    /// `load_forward`.
     ///
     /// # Example
     ///
@@ -1132,8 +1348,8 @@ impl Migrator {
             .get(entity)
             .ok_or_else(|| MigrationError::EntityNotFound(entity.to_string()))?;
 
-        let version_key = &path.version_key;
-        let data_key = &path.data_key;
+        let version_key = path.version_key();
+        let data_key = path.data_key();
 
         let obj = value.as_object().ok_or_else(|| {
             MigrationError::DeserializationError("Expected JSON object".to_string())
@@ -1172,46 +1388,13 @@ impl Migrator {
             (data, fields)
         };
 
-        // Check if version is known
-        let is_known_version = path.versions.contains(&original_version);
-        let was_lossy = !is_known_version;
+        // A registered version is migrated to the latest; a version newer than the latest is
+        // read with the latest type as it is. Anything else is an unregistered version.
+        let (standing, run) = self
+            .admit(entity, path, &original_version, LoadKind::Forward)?
+            .into_parts();
 
-        // Determine which version to use for deserialization
-        let target_version = if is_known_version {
-            original_version.clone()
-        } else {
-            // Use the latest known version for unknown versions
-            path.versions.last().cloned().ok_or_else(|| {
-                MigrationError::DeserializationError(
-                    "No versions registered for entity".to_string(),
-                )
-            })?
-        };
-
-        // Apply migrations if needed (from known version to latest)
-        let mut current_data = data_value.clone();
-        let mut current_version = if is_known_version {
-            original_version.clone()
-        } else {
-            // For unknown versions, skip migration and deserialize directly
-            target_version.clone()
-        };
-
-        if is_known_version {
-            // Apply migration steps
-            while let Some(migrate_fn) = path.steps.get(&current_version) {
-                current_data = migrate_fn(current_data)?;
-                match path.versions.iter().position(|v| v == &current_version) {
-                    Some(idx) if idx + 1 < path.versions.len() => {
-                        current_version = path.versions[idx + 1].clone();
-                    }
-                    _ => break,
-                }
-            }
-        }
-
-        // Finalize into domain model
-        let domain_value = (path.finalize)(current_data)?;
+        let domain_value = run.execute(data_value)?;
 
         // Deserialize to domain type
         let domain: D = serde_json::from_value(domain_value.clone()).map_err(|e| {
@@ -1233,9 +1416,9 @@ impl Migrator {
         let ctx = ForwardContext::new(
             original_version,
             unknown_fields,
-            was_lossy,
-            version_key.clone(),
-            data_key.clone(),
+            standing,
+            version_key.to_string(),
+            data_key.to_string(),
             is_flat,
         );
 
@@ -1487,7 +1670,7 @@ impl Migrator {
     ///
     /// # Errors
     ///
-    /// Returns `MigrationPathNotDefined` if the entity is not registered with save support.
+    /// Returns `EntityNotFound` if the entity is not registered with save support.
     /// Returns `SerializationError` if the entity cannot be serialized.
     ///
     /// # Example
@@ -1529,7 +1712,7 @@ impl Migrator {
             MigrationError::SerializationError(format!("Failed to serialize entity: {}", e))
         })?;
 
-        (saver.save_fn)(domain_value, &path.version_key, &path.data_key)
+        (saver.save_fn)(domain_value, path.version_key(), path.data_key())
     }
 
     /// Saves a domain entity to a JSON string in flat format using its latest versioned format, by entity name.
@@ -1548,7 +1731,7 @@ impl Migrator {
     ///
     /// # Errors
     ///
-    /// Returns `MigrationPathNotDefined` if the entity is not registered with save support.
+    /// Returns `EntityNotFound` if the entity is not registered with save support.
     /// Returns `SerializationError` if the entity cannot be serialized.
     ///
     /// # Example
@@ -1578,7 +1761,7 @@ impl Migrator {
             MigrationError::SerializationError(format!("Failed to serialize entity: {}", e))
         })?;
 
-        (saver.save_flat_fn)(domain_value, &path.version_key)
+        (saver.save_flat_fn)(domain_value, path.version_key())
     }
 }
 
@@ -1592,6 +1775,7 @@ impl Default for Migrator {
 pub struct MigratorBuilder {
     default_version_key: Option<String>,
     default_data_key: Option<String>,
+    unregistered_version_policy: UnregisteredVersionPolicy,
 }
 
 impl MigratorBuilder {
@@ -1599,6 +1783,7 @@ impl MigratorBuilder {
         Self {
             default_version_key: None,
             default_data_key: None,
+            unregistered_version_policy: UnregisteredVersionPolicy::default(),
         }
     }
 
@@ -1622,6 +1807,15 @@ impl MigratorBuilder {
         self
     }
 
+    /// Sets how data with an unregistered version is treated.
+    ///
+    /// The default accepts such data and logs a warning (see [`UnregisteredVersionPolicy`]).
+    /// Pass [`UnregisteredVersionPolicy::Reject`] to get the 0.23 behaviour now.
+    pub fn unregistered_version_policy(mut self, policy: UnregisteredVersionPolicy) -> Self {
+        self.unregistered_version_policy = policy;
+        self
+    }
+
     /// Builds the `Migrator` with the configured defaults.
     pub fn build(self) -> Migrator {
         Migrator {
@@ -1629,6 +1823,7 @@ impl MigratorBuilder {
             default_version_key: self.default_version_key,
             default_data_key: self.default_data_key,
             domain_savers: HashMap::new(),
+            unregistered_version_policy: self.unregistered_version_policy,
         }
     }
 }
@@ -1637,34 +1832,32 @@ impl MigratorBuilder {
 pub struct Start;
 
 /// Marker type for builder state: has a starting version
-pub struct HasFrom<V>(PhantomData<V>);
+pub struct HasFrom<V> {
+    draft: PathDraft,
+    _version: PhantomData<V>,
+}
 
 /// Marker type for builder state: has intermediate steps
-pub struct HasSteps<V>(PhantomData<V>);
+pub struct HasSteps<V> {
+    draft: PathDraft,
+    _version: PhantomData<V>,
+}
 
 /// Builder for defining migration paths.
 pub struct MigrationPathBuilder<State> {
     entity: String,
-    steps: HashMap<String, MigrationFn>,
-    versions: Vec<String>,
-    version_key: String,
-    data_key: String,
     custom_version_key: Option<String>,
     custom_data_key: Option<String>,
-    _state: PhantomData<State>,
+    state: State,
 }
 
 impl MigrationPathBuilder<Start> {
     fn new(entity: String) -> Self {
         Self {
             entity,
-            steps: HashMap::new(),
-            versions: Vec::new(),
-            version_key: String::from("version"),
-            data_key: String::from("data"),
             custom_version_key: None,
             custom_data_key: None,
-            _state: PhantomData,
+            state: Start,
         }
     }
 
@@ -1692,18 +1885,14 @@ impl MigrationPathBuilder<Start> {
 
     /// Sets the starting version for migrations.
     pub fn from<V: Versioned + DeserializeOwned>(self) -> MigrationPathBuilder<HasFrom<V>> {
-        let mut versions = self.versions;
-        versions.push(V::VERSION.to_string());
-
         MigrationPathBuilder {
             entity: self.entity,
-            steps: self.steps,
-            versions,
-            version_key: V::VERSION_KEY.to_string(),
-            data_key: V::DATA_KEY.to_string(),
             custom_version_key: self.custom_version_key,
             custom_data_key: self.custom_data_key,
-            _state: PhantomData,
+            state: HasFrom {
+                draft: PathDraft::start(V::VERSION, V::VERSION_KEY, V::DATA_KEY),
+                _version: PhantomData,
+            },
         }
     }
 }
@@ -1713,12 +1902,11 @@ where
     V: Versioned + DeserializeOwned,
 {
     /// Adds a migration step to the next version.
-    pub fn step<Next>(mut self) -> MigrationPathBuilder<HasSteps<Next>>
+    pub fn step<Next>(self) -> MigrationPathBuilder<HasSteps<Next>>
     where
         V: MigratesTo<Next>,
         Next: Versioned + DeserializeOwned + Serialize,
     {
-        let from_version = V::VERSION.to_string();
         let migration_fn: MigrationFn = Box::new(move |value| {
             let from_value: V = serde_json::from_value(value).map_err(|e| {
                 MigrationError::DeserializationError(format!(
@@ -1738,18 +1926,14 @@ where
             })
         });
 
-        self.steps.insert(from_version, migration_fn);
-        self.versions.push(Next::VERSION.to_string());
-
         MigrationPathBuilder {
             entity: self.entity,
-            steps: self.steps,
-            versions: self.versions,
-            version_key: self.version_key,
-            data_key: self.data_key,
             custom_version_key: self.custom_version_key,
             custom_data_key: self.custom_data_key,
-            _state: PhantomData,
+            state: HasSteps {
+                draft: self.state.draft.push_step(Next::VERSION, migration_fn),
+                _version: PhantomData,
+            },
         }
     }
 
@@ -1779,14 +1963,7 @@ where
 
         MigrationPath {
             entity: self.entity,
-            inner: EntityMigrationPath {
-                steps: self.steps,
-                finalize,
-                versions: self.versions.clone(),
-                version_key: self.version_key,
-                data_key: self.data_key,
-            },
-            versions: self.versions,
+            inner: self.state.draft.finish(finalize),
             custom_version_key: self.custom_version_key,
             custom_data_key: self.custom_data_key,
             save_fn: None,
@@ -1908,14 +2085,7 @@ where
 
         MigrationPath {
             entity: self.entity,
-            inner: EntityMigrationPath {
-                steps: self.steps,
-                finalize,
-                versions: self.versions.clone(),
-                version_key: self.version_key,
-                data_key: self.data_key,
-            },
-            versions: self.versions,
+            inner: self.state.draft.finish(finalize),
             custom_version_key: self.custom_version_key,
             custom_data_key: self.custom_data_key,
             save_fn: Some(save_fn),
@@ -1930,12 +2100,11 @@ where
     V: Versioned + DeserializeOwned,
 {
     /// Adds another migration step.
-    pub fn step<Next>(mut self) -> MigrationPathBuilder<HasSteps<Next>>
+    pub fn step<Next>(self) -> MigrationPathBuilder<HasSteps<Next>>
     where
         V: MigratesTo<Next>,
         Next: Versioned + DeserializeOwned + Serialize,
     {
-        let from_version = V::VERSION.to_string();
         let migration_fn: MigrationFn = Box::new(move |value| {
             let from_value: V = serde_json::from_value(value).map_err(|e| {
                 MigrationError::DeserializationError(format!(
@@ -1955,18 +2124,14 @@ where
             })
         });
 
-        self.steps.insert(from_version, migration_fn);
-        self.versions.push(Next::VERSION.to_string());
-
         MigrationPathBuilder {
             entity: self.entity,
-            steps: self.steps,
-            versions: self.versions,
-            version_key: self.version_key,
-            data_key: self.data_key,
             custom_version_key: self.custom_version_key,
             custom_data_key: self.custom_data_key,
-            _state: PhantomData,
+            state: HasSteps {
+                draft: self.state.draft.push_step(Next::VERSION, migration_fn),
+                _version: PhantomData,
+            },
         }
     }
 
@@ -1996,14 +2161,7 @@ where
 
         MigrationPath {
             entity: self.entity,
-            inner: EntityMigrationPath {
-                steps: self.steps,
-                finalize,
-                versions: self.versions.clone(),
-                version_key: self.version_key,
-                data_key: self.data_key,
-            },
-            versions: self.versions,
+            inner: self.state.draft.finish(finalize),
             custom_version_key: self.custom_version_key,
             custom_data_key: self.custom_data_key,
             save_fn: None,
@@ -2094,14 +2252,7 @@ where
 
         MigrationPath {
             entity: self.entity,
-            inner: EntityMigrationPath {
-                steps: self.steps,
-                finalize,
-                versions: self.versions.clone(),
-                version_key: self.version_key,
-                data_key: self.data_key,
-            },
-            versions: self.versions,
+            inner: self.state.draft.finish(finalize),
             custom_version_key: self.custom_version_key,
             custom_data_key: self.custom_data_key,
             save_fn: Some(save_fn),
@@ -2114,9 +2265,7 @@ where
 /// A complete migration path from versioned DTOs to a domain model.
 pub struct MigrationPath<D> {
     entity: String,
-    inner: EntityMigrationPath,
-    /// List of versions in the migration path for validation
-    versions: Vec<String>,
+    inner: PathParts,
     /// Custom version key override (takes precedence over Migrator defaults)
     custom_version_key: Option<String>,
     /// Custom data key override (takes precedence over Migrator defaults)
@@ -2192,6 +2341,14 @@ impl ConfigMigrator {
     ///
     /// - Returns `MigrationError::DeserializationError` if the key doesn't contain a valid array.
     /// - Returns migration errors if the data cannot be migrated.
+    ///
+    /// # Unregistered versions
+    ///
+    /// Each element is loaded as by `Migrator::load_flat_from`: a version string that is not
+    /// one of the registered versions (one newer than the latest registered version included)
+    /// is, by default, read with the latest registered type and logged as a warning. With
+    /// [`UnregisteredVersionPolicy::Reject`] on the `Migrator`, and always from 0.23, the query
+    /// returns `MigrationError::MigrationPathNotDefined`.
     ///
     /// # Example
     ///
@@ -2614,87 +2771,6 @@ mod tests {
         // Should be compact JSON (not pretty-printed)
         assert!(!json.contains('\n'));
         assert!(json.contains("\"version\":\"2.0.0\""));
-    }
-
-    #[test]
-    fn test_validation_invalid_version_order() {
-        // Manually construct a path with invalid version ordering
-        let entity = "test".to_string();
-        let versions = vec!["2.0.0".to_string(), "1.0.0".to_string()]; // Wrong order
-
-        let result = Migrator::validate_migration_path(&entity, &versions);
-        assert!(matches!(
-            result,
-            Err(MigrationError::InvalidVersionOrder { .. })
-        ));
-
-        if let Err(MigrationError::InvalidVersionOrder {
-            entity: e,
-            from,
-            to,
-        }) = result
-        {
-            assert_eq!(e, "test");
-            assert_eq!(from, "2.0.0");
-            assert_eq!(to, "1.0.0");
-        }
-    }
-
-    #[test]
-    fn test_validation_circular_path() {
-        // Manually construct a path with circular reference
-        let entity = "test".to_string();
-        let versions = vec![
-            "1.0.0".to_string(),
-            "2.0.0".to_string(),
-            "1.0.0".to_string(), // Circular!
-        ];
-
-        let result = Migrator::validate_migration_path(&entity, &versions);
-        assert!(matches!(
-            result,
-            Err(MigrationError::CircularMigrationPath { .. })
-        ));
-
-        if let Err(MigrationError::CircularMigrationPath { entity: e, path }) = result {
-            assert_eq!(e, "test");
-            assert!(path.contains("1.0.0"));
-            assert!(path.contains("2.0.0"));
-        }
-    }
-
-    #[test]
-    fn test_validation_valid_path() {
-        // Valid migration path
-        let entity = "test".to_string();
-        let versions = vec![
-            "1.0.0".to_string(),
-            "1.1.0".to_string(),
-            "2.0.0".to_string(),
-        ];
-
-        let result = Migrator::validate_migration_path(&entity, &versions);
-        assert!(result.is_ok());
-    }
-
-    #[test]
-    fn test_validation_empty_path() {
-        // Empty path should be valid
-        let entity = "test".to_string();
-        let versions = vec![];
-
-        let result = Migrator::validate_migration_path(&entity, &versions);
-        assert!(result.is_ok());
-    }
-
-    #[test]
-    fn test_validation_single_version() {
-        // Single version path should be valid (no steps, just final conversion)
-        let entity = "test".to_string();
-        let versions = vec!["1.0.0".to_string()];
-
-        let result = Migrator::validate_migration_path(&entity, &versions);
-        assert!(result.is_ok());
     }
 
     // Tests for Vec operations

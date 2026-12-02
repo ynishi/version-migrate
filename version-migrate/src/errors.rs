@@ -20,7 +20,21 @@ pub enum MigrationError {
     #[error("Entity '{0}' not found")]
     EntityNotFound(String),
 
-    /// No migration path is defined for the given entity and version.
+    /// The data carries a version that the entity's migration path does not accept.
+    ///
+    /// Returned by the `load` family when the policy is
+    /// [`UnregisteredVersionPolicy::Reject`](crate::UnregisteredVersionPolicy::Reject), and by
+    /// every load from 0.23. For `load_forward*` it is only returned for a version that is not
+    /// newer than the latest registered one.
+    ///
+    /// To tell why, pass the carried entity and version to
+    /// [`Migrator::version_standing`](crate::Migrator::version_standing):
+    /// [`VersionStanding::Newer`](crate::VersionStanding::Newer) is data written by a newer
+    /// version (read it with `load_forward`), while
+    /// [`VersionStanding::Unregistered`](crate::VersionStanding::Unregistered) is an old,
+    /// in-between or malformed version such as a typo. The one exception is
+    /// `load_with_fallback` refusing a version field that is not a string: `version` is then
+    /// the JSON text of that value (for example `2`), which is not a version string to classify.
     #[error("No migration path defined for entity '{entity}' version '{version}'")]
     MigrationPathNotDefined {
         /// The entity name.

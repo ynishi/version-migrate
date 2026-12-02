@@ -267,6 +267,33 @@ Forward compatibility assumes **additive-only schema changes**:
 
 If your schema has breaking changes, define a proper migration path instead.
 
+#### Versions that are not on the migration path (changes in 0.23)
+
+Until now, data whose version string is not one of the registered versions (`"0.9.0"`, `"2.5.0"` between two registered versions, `"9.9.9"`, a typo such as `"1.o.0"`) was read with the **latest** registered type, without any notice. From 0.23 that is an error: `MigrationError::MigrationPathNotDefined { entity, version }`.
+
+0.22 gives one release of notice and does not change what is read by default:
+
+- The default logs a warning through the [`log`](https://crates.io/crates/log) crate (nothing is printed unless the application installs a logger). The first occurrence per entity and `Migrator` is a `warn!`; later ones are `debug!`. A program that builds a new `Migrator` for every load gets the warning on every load.
+- To get the 0.23 behaviour now, opt in:
+
+```rust
+use version_migrate::{Migrator, UnregisteredVersionPolicy};
+
+let migrator = Migrator::builder()
+    .unregistered_version_policy(UnregisteredVersionPolicy::Reject)
+    .build();
+
+// or, for a migrator made by `migrator!` / `Migrator::new()`:
+let migrator = migrator!("task" => [TaskV1, TaskV2, TaskEntity])?
+    .with_unregistered_version_policy(UnregisteredVersionPolicy::Reject);
+```
+
+- The default (`UnregisteredVersionPolicy::Warn`) is `#[deprecated]`: it goes away in 0.23.
+- Data **without** a version field is not affected: `load_with_fallback` keeps reading it from the first version. A version field that is present but not a string (`{"version": 2, ...}`) is read from the first version with a warning, and is an error with `Reject` and from 0.23.
+- `load_forward` / `load_forward_flat` keep reading a version that is **newer** than the latest registered one (it must parse as semver and have higher precedence) without a warning. Any other version they cannot place (older, in between, not semver) follows the same rule as above.
+- If your latest registered version is not semver (only possible for a path with a single version), "newer" cannot be judged: such a path has no newer versions, so `load_forward` also treats every unregistered version as above (warning now, error from 0.23).
+- To tell a newer version from a typo after a `MigrationPathNotDefined`, pass the error's entity and version to `Migrator::version_standing`; it returns `VersionStanding::Registered`, `Newer` (read it with `load_forward`) or `Unregistered`. `Forwardable::version_standing()` reports the same for a value loaded with `load_forward`.
+
 ### Saving Domain Entities Directly
 
 There are two ways to save domain entities directly using their latest version:
@@ -879,6 +906,7 @@ println!("Config stored at: {}", file_path.display());
 
 **Features:**
 - **Atomicity**: Temporary file + atomic rename ensures all-or-nothing updates
+- **Permissions (Unix)**: Rewriting an existing file keeps its permission bits (`mode & 0o777`; setuid/setgid/sticky are not carried over, owner and group are not carried over). A new file gets the default mode of the process umask
 - **Retry Logic**: Configurable retry count for rename operations (default: 3)
 - **Format Support**: TOML or JSON with automatic conversion
 - **Load Strategies**:

@@ -519,7 +519,9 @@ macro_rules! migrator {
 pub use errors::{IoOperationKind, MigrationError, StoreError};
 
 // Re-export migrator types
-pub use migrator::{ConfigMigrator, MigrationPath, Migrator};
+pub use migrator::{
+    ConfigMigrator, MigrationPath, Migrator, UnregisteredVersionPolicy, VersionStanding,
+};
 
 // Re-export storage types
 pub use local_store::{AtomicWriteConfig, FileStorageStrategy, FormatStrategy, LoadBehavior};

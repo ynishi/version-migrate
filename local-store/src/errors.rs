@@ -28,6 +28,8 @@ pub enum IoOperationKind {
     ReadDir,
     /// Syncing file contents to disk
     Sync,
+    /// Setting file permissions
+    SetPermissions,
 }
 
 impl fmt::Display for IoOperationKind {
@@ -41,6 +43,7 @@ impl fmt::Display for IoOperationKind {
             Self::CreateDir => write!(f, "create directory"),
             Self::ReadDir => write!(f, "read directory"),
             Self::Sync => write!(f, "sync"),
+            Self::SetPermissions => write!(f, "set permissions on"),
         }
     }
 }
@@ -163,6 +166,10 @@ mod tests {
         assert_eq!(IoOperationKind::CreateDir.to_string(), "create directory");
         assert_eq!(IoOperationKind::ReadDir.to_string(), "read directory");
         assert_eq!(IoOperationKind::Sync.to_string(), "sync");
+        assert_eq!(
+            IoOperationKind::SetPermissions.to_string(),
+            "set permissions on"
+        );
     }
 
     #[test]

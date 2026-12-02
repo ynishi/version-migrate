@@ -1,11 +1,14 @@
 //! Atomic file I/O helpers shared across storage types.
 //!
-//! Provides `get_temp_path`, `atomic_rename`, and `cleanup_temp_files` as
-//! free functions so that `FileStorage`, `DirStorage`, and `AsyncDirStorage`
-//! can all delegate to a single implementation instead of duplicating the
-//! logic in each `impl` block.
+//! Provides [`write_atomic`] (the whole write procedure) and its building
+//! blocks `get_temp_path`, `atomic_rename`, and `cleanup_temp_files` as free
+//! functions so that `FileStorage`, `DirStorage`, and `AsyncDirStorage` can all
+//! delegate to a single implementation instead of duplicating the logic in
+//! each `impl` block.
 
 use crate::errors::{IoOperationKind, StoreError};
+use crate::storage::AtomicWriteConfig;
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
@@ -13,6 +16,15 @@ use std::time::Duration;
 /// Per-process monotonic counter appended to temporary file names so that
 /// concurrent writers inside one process never share a temporary path.
 static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
+/// How many temporary paths [`write_atomic`] tries before giving up when each
+/// one it picks is already taken.
+const TMP_OPEN_ATTEMPTS: usize = 16;
+
+/// The permission bits carried over from an existing target to its
+/// replacement. setuid, setgid and sticky are not carried over.
+#[cfg(unix)]
+const PRESERVED_MODE_MASK: u32 = 0o777;
 
 /// Minimum age before an orphaned temporary file is removed by
 /// [`cleanup_temp_files`].
@@ -125,6 +137,264 @@ pub fn atomic_rename(
     })
 }
 
+/// Write `content` to `target` atomically.
+///
+/// Steps: create the parent directory if it is missing, write a temporary file
+/// next to `target`, sync it, rename it over `target` (with the retries from
+/// `config`), sync the parent directory, and, if `config.cleanup_tmp_files` is
+/// set, remove old orphaned temporary files. If a step before the rename
+/// fails, the temporary file is removed and the original error is returned.
+///
+/// On Unix, when `target` already exists the replacement gets the same
+/// permission bits (`mode & 0o777`; setuid, setgid and sticky are not carried
+/// over). The mode is set on the temporary file before any content is written,
+/// so the content is never visible with a wider mode. A new file gets the
+/// default mode (the process umask applies), as before.
+///
+/// The temporary file is created exclusively (`O_EXCL`): a path that already
+/// exists is never opened, and the next temporary path is tried instead.
+///
+/// # Known limitations
+///
+/// - Owner and group are not carried over (that needs privileges). ACLs and
+///   extended attributes are not carried over either.
+/// - If `target` is a symlink, the link itself is replaced by a regular file
+///   (as before); the mode is taken from the file the link points to.
+/// - On a file system that refuses to set the mode of the temporary file, an
+///   overwrite fails with `IoOperationKind::SetPermissions`. Failing is
+///   preferred over writing the content with a wider mode.
+/// - If another writer changes the mode of `target` between the moment its
+///   metadata is read and the rename, that change is overwritten. This crate
+///   takes no lock.
+///
+/// # Errors
+///
+/// `StoreError::IoError` with the operation that failed: `CreateDir`, `Read`
+/// (metadata of an existing target), `Create` (temporary file),
+/// `SetPermissions`, `Write`, `Sync`, or `Rename`. When the temporary file
+/// cannot be removed after a failure, that is added to the `context` of the
+/// returned error.
+pub fn write_atomic(
+    target: &Path,
+    content: &[u8],
+    config: &AtomicWriteConfig,
+) -> Result<(), StoreError> {
+    if let Some(parent) = target.parent() {
+        if !parent.as_os_str().is_empty() && !parent.exists() {
+            std::fs::create_dir_all(parent).map_err(|e| StoreError::IoError {
+                operation: IoOperationKind::CreateDir,
+                path: parent.display().to_string(),
+                context: Some("parent directory".to_string()),
+                error: e.to_string(),
+            })?;
+        }
+    }
+
+    let existing_mode = existing_mode(target)?;
+    let (file, tmp_path) = create_temp_file(existing_mode, || get_temp_path(target))?;
+
+    // Past this point the temporary file exists; every failure up to the rename
+    // removes it explicitly (not in a destructor, so a failure to remove it can
+    // be reported).
+    if let Err(err) = write_and_rename(
+        file,
+        &tmp_path,
+        target,
+        content,
+        existing_mode,
+        config.retry_count,
+    ) {
+        return Err(match std::fs::remove_file(&tmp_path) {
+            Ok(()) => err,
+            Err(cleanup) => with_cleanup_failure(err, &tmp_path, cleanup),
+        });
+    }
+
+    // The rename has happened, so a failure from here on must not remove the
+    // temporary path (it no longer exists).
+    sync_parent_dir(target)?;
+
+    if config.cleanup_tmp_files {
+        let _ = cleanup_temp_files(target);
+    }
+
+    Ok(())
+}
+
+/// The permission bits of the file currently at `target`, or `None` when there
+/// is no such file.
+#[cfg(unix)]
+fn existing_mode(target: &Path) -> Result<Option<u32>, StoreError> {
+    use std::os::unix::fs::MetadataExt;
+
+    match std::fs::metadata(target) {
+        Ok(metadata) => Ok(Some(metadata.mode() & PRESERVED_MODE_MASK)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        // A symlink whose target cannot be resolved (for example a loop) is
+        // replaced by the rename like any other link, so there is no mode to
+        // carry over.
+        Err(_) if std::fs::symlink_metadata(target).is_ok_and(|m| m.file_type().is_symlink()) => {
+            Ok(None)
+        }
+        Err(e) => Err(StoreError::IoError {
+            operation: IoOperationKind::Read,
+            path: target.display().to_string(),
+            context: Some("existing file metadata".to_string()),
+            error: e.to_string(),
+        }),
+    }
+}
+
+/// Modes are only carried over on Unix.
+#[cfg(not(unix))]
+fn existing_mode(_target: &Path) -> Result<Option<u32>, StoreError> {
+    Ok(None)
+}
+
+/// Open options for a new temporary file: exclusive creation, with the mode of
+/// the file it replaces when there is one.
+fn temp_open_options(existing_mode: Option<u32>) -> std::fs::OpenOptions {
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+
+    #[cfg(unix)]
+    if let Some(mode) = existing_mode {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(mode);
+    }
+    #[cfg(not(unix))]
+    let _ = existing_mode;
+
+    options
+}
+
+/// Create the temporary file exclusively, trying the next path from `next_path`
+/// whenever the one it returned is already taken.
+///
+/// Gives up after [`TMP_OPEN_ATTEMPTS`] taken paths. An error from `next_path`
+/// is returned as it is.
+fn create_temp_file(
+    existing_mode: Option<u32>,
+    mut next_path: impl FnMut() -> Result<PathBuf, StoreError>,
+) -> Result<(std::fs::File, PathBuf), StoreError> {
+    let mut last_tried = String::new();
+
+    for _ in 0..TMP_OPEN_ATTEMPTS {
+        let tmp_path = next_path()?;
+
+        match temp_open_options(existing_mode).open(&tmp_path) {
+            Ok(file) => return Ok((file, tmp_path)),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                last_tried = tmp_path.display().to_string();
+            }
+            Err(e) => {
+                return Err(StoreError::IoError {
+                    operation: IoOperationKind::Create,
+                    path: tmp_path.display().to_string(),
+                    context: Some("temporary file".to_string()),
+                    error: e.to_string(),
+                });
+            }
+        }
+    }
+
+    Err(taken_temp_paths_error(last_tried))
+}
+
+fn taken_temp_paths_error(last_tried: String) -> StoreError {
+    StoreError::IoError {
+        operation: IoOperationKind::Create,
+        path: last_tried,
+        context: Some("temporary file".to_string()),
+        error: format!(
+            "no unused temporary path after {} attempts",
+            TMP_OPEN_ATTEMPTS
+        ),
+    }
+}
+
+/// Everything between creating the temporary file and the rename.
+///
+/// The mode is set before the first write so that the content is never visible
+/// with a wider mode.
+fn write_and_rename(
+    mut file: std::fs::File,
+    tmp_path: &Path,
+    target: &Path,
+    content: &[u8],
+    existing_mode: Option<u32>,
+    retry_count: usize,
+) -> Result<(), StoreError> {
+    #[cfg(unix)]
+    if let Some(mode) = existing_mode {
+        use std::os::unix::fs::PermissionsExt;
+        // The open call applied the umask; this sets the mode exactly.
+        file.set_permissions(std::fs::Permissions::from_mode(mode))
+            .map_err(|e| StoreError::IoError {
+                operation: IoOperationKind::SetPermissions,
+                path: tmp_path.display().to_string(),
+                context: Some("temporary file".to_string()),
+                error: e.to_string(),
+            })?;
+    }
+    #[cfg(not(unix))]
+    let _ = existing_mode;
+
+    file.write_all(content).map_err(|e| StoreError::IoError {
+        operation: IoOperationKind::Write,
+        path: tmp_path.display().to_string(),
+        context: Some("temporary file".to_string()),
+        error: e.to_string(),
+    })?;
+
+    file.sync_all().map_err(|e| StoreError::IoError {
+        operation: IoOperationKind::Sync,
+        path: tmp_path.display().to_string(),
+        context: Some("temporary file".to_string()),
+        error: e.to_string(),
+    })?;
+
+    drop(file);
+
+    atomic_rename(tmp_path, target, retry_count)
+}
+
+/// Add the failure to remove the temporary file to the error that made the
+/// write fail, so that neither reason is lost.
+fn with_cleanup_failure(err: StoreError, tmp_path: &Path, cleanup: std::io::Error) -> StoreError {
+    match err {
+        StoreError::IoError {
+            operation,
+            path,
+            context,
+            error,
+        } => {
+            let note = format!(
+                "cleanup of '{}' also failed: {}",
+                tmp_path.display(),
+                cleanup
+            );
+            let context = match context {
+                Some(context) => format!("{}; {}", context, note),
+                None => note,
+            };
+            StoreError::IoError {
+                operation,
+                path,
+                context: Some(context),
+                error,
+            }
+        }
+        // The write steps only produce `IoError`, but the type does not say so.
+        other => StoreError::IoError {
+            operation: IoOperationKind::Delete,
+            path: tmp_path.display().to_string(),
+            context: Some(format!("temporary file, after: {}", other)),
+            error: cleanup.to_string(),
+        },
+    }
+}
+
 /// Remove orphaned `.<filename>.tmp.*` files in the same directory as
 /// `target_path`.
 ///
@@ -197,7 +467,190 @@ pub mod async_io {
     //! call `super::get_temp_path(target_path)` from async callers.
 
     use crate::errors::{IoOperationKind, StoreError};
-    use std::path::Path;
+    use crate::storage::AtomicWriteConfig;
+    use std::path::{Path, PathBuf};
+    use tokio::io::AsyncWriteExt;
+
+    /// Write `content` to `target` atomically (async).
+    ///
+    /// Same procedure, guarantees and limitations as [`super::write_atomic`],
+    /// using `tokio::fs`: the temporary file is created exclusively, an
+    /// existing target's permission bits (`mode & 0o777`, Unix only) are set on
+    /// the temporary file before any content is written, and the temporary file
+    /// is removed explicitly when a step before the rename fails.
+    ///
+    /// # Errors
+    ///
+    /// See [`super::write_atomic`].
+    pub async fn write_atomic(
+        target: &Path,
+        content: &[u8],
+        config: &AtomicWriteConfig,
+    ) -> Result<(), StoreError> {
+        if let Some(parent) = target.parent() {
+            if !parent.as_os_str().is_empty()
+                && !tokio::fs::try_exists(parent).await.unwrap_or(false)
+            {
+                tokio::fs::create_dir_all(parent)
+                    .await
+                    .map_err(|e| StoreError::IoError {
+                        operation: IoOperationKind::CreateDir,
+                        path: parent.display().to_string(),
+                        context: Some("parent directory (async)".to_string()),
+                        error: e.to_string(),
+                    })?;
+            }
+        }
+
+        let existing_mode = existing_mode(target).await?;
+        let (file, tmp_path) =
+            create_temp_file(existing_mode, || super::get_temp_path(target)).await?;
+
+        // Past this point the temporary file exists; every failure up to the
+        // rename removes it explicitly (not in a destructor, so a failure to
+        // remove it can be reported).
+        if let Err(err) = write_and_rename(
+            file,
+            &tmp_path,
+            target,
+            content,
+            existing_mode,
+            config.retry_count,
+        )
+        .await
+        {
+            return Err(match tokio::fs::remove_file(&tmp_path).await {
+                Ok(()) => err,
+                Err(cleanup) => super::with_cleanup_failure(err, &tmp_path, cleanup),
+            });
+        }
+
+        // The rename has happened, so a failure from here on must not remove
+        // the temporary path (it no longer exists).
+        sync_parent_dir(target).await?;
+
+        if config.cleanup_tmp_files {
+            let _ = cleanup_temp_files(target).await;
+        }
+
+        Ok(())
+    }
+
+    /// The permission bits of the file currently at `target`, or `None` when
+    /// there is no such file.
+    #[cfg(unix)]
+    async fn existing_mode(target: &Path) -> Result<Option<u32>, StoreError> {
+        use std::os::unix::fs::MetadataExt;
+
+        match tokio::fs::metadata(target).await {
+            Ok(metadata) => Ok(Some(metadata.mode() & super::PRESERVED_MODE_MASK)),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            // A symlink whose target cannot be resolved (for example a loop)
+            // is replaced by the rename like any other link, so there is no
+            // mode to carry over.
+            Err(e) => match tokio::fs::symlink_metadata(target).await {
+                Ok(link) if link.file_type().is_symlink() => Ok(None),
+                _ => Err(StoreError::IoError {
+                    operation: IoOperationKind::Read,
+                    path: target.display().to_string(),
+                    context: Some("existing file metadata (async)".to_string()),
+                    error: e.to_string(),
+                }),
+            },
+        }
+    }
+
+    /// Modes are only carried over on Unix.
+    #[cfg(not(unix))]
+    async fn existing_mode(_target: &Path) -> Result<Option<u32>, StoreError> {
+        Ok(None)
+    }
+
+    /// Create the temporary file exclusively, trying the next path from
+    /// `next_path` whenever the one it returned is already taken.
+    ///
+    /// Same contract as the sync `create_temp_file`: gives up after
+    /// `TMP_OPEN_ATTEMPTS` taken paths and returns an error from `next_path`
+    /// as it is. `next_path` only builds a path and does no I/O.
+    async fn create_temp_file(
+        existing_mode: Option<u32>,
+        mut next_path: impl FnMut() -> Result<PathBuf, StoreError>,
+    ) -> Result<(tokio::fs::File, PathBuf), StoreError> {
+        let mut last_tried = String::new();
+
+        for _ in 0..super::TMP_OPEN_ATTEMPTS {
+            let tmp_path = next_path()?;
+
+            // The options are built with std and converted, so this does not
+            // depend on tokio exposing `mode` itself.
+            let options = tokio::fs::OpenOptions::from(super::temp_open_options(existing_mode));
+            match options.open(&tmp_path).await {
+                Ok(file) => return Ok((file, tmp_path)),
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                    last_tried = tmp_path.display().to_string();
+                }
+                Err(e) => {
+                    return Err(StoreError::IoError {
+                        operation: IoOperationKind::Create,
+                        path: tmp_path.display().to_string(),
+                        context: Some("temporary file (async)".to_string()),
+                        error: e.to_string(),
+                    });
+                }
+            }
+        }
+
+        Err(super::taken_temp_paths_error(last_tried))
+    }
+
+    /// Everything between creating the temporary file and the rename.
+    ///
+    /// The mode is set before the first write so that the content is never
+    /// visible with a wider mode.
+    async fn write_and_rename(
+        mut file: tokio::fs::File,
+        tmp_path: &Path,
+        target: &Path,
+        content: &[u8],
+        existing_mode: Option<u32>,
+        retry_count: usize,
+    ) -> Result<(), StoreError> {
+        #[cfg(unix)]
+        if let Some(mode) = existing_mode {
+            use std::os::unix::fs::PermissionsExt;
+            // The open call applied the umask; this sets the mode exactly.
+            file.set_permissions(std::fs::Permissions::from_mode(mode))
+                .await
+                .map_err(|e| StoreError::IoError {
+                    operation: IoOperationKind::SetPermissions,
+                    path: tmp_path.display().to_string(),
+                    context: Some("temporary file (async)".to_string()),
+                    error: e.to_string(),
+                })?;
+        }
+        #[cfg(not(unix))]
+        let _ = existing_mode;
+
+        file.write_all(content)
+            .await
+            .map_err(|e| StoreError::IoError {
+                operation: IoOperationKind::Write,
+                path: tmp_path.display().to_string(),
+                context: Some("temporary file (async)".to_string()),
+                error: e.to_string(),
+            })?;
+
+        file.sync_all().await.map_err(|e| StoreError::IoError {
+            operation: IoOperationKind::Sync,
+            path: tmp_path.display().to_string(),
+            context: Some("temporary file (async)".to_string()),
+            error: e.to_string(),
+        })?;
+
+        drop(file);
+
+        atomic_rename(tmp_path, target, retry_count).await
+    }
 
     /// Rename `tmp_path` to `target_path` atomically (async), retrying up to
     /// `retry_count` times with a 10 ms `tokio::time::sleep` between attempts.
@@ -276,13 +729,29 @@ pub mod async_io {
 
         while let Ok(Some(entry)) = entries.next_entry().await {
             if let Ok(name) = entry.file_name().into_string() {
-                if name.starts_with(&prefix) && super::is_older_than(&entry.path(), min_age) {
+                if name.starts_with(&prefix) && is_older_than(&entry.path(), min_age).await {
                     let _ = tokio::fs::remove_file(entry.path()).await;
                 }
             }
         }
 
         Ok(())
+    }
+
+    /// Async counterpart of the sync `is_older_than`: best-effort check that a
+    /// file's mtime is at least `min_age` in the past, using `tokio::fs` so the
+    /// async runtime thread is never blocked on a metadata call.
+    ///
+    /// Returns `false` when metadata or mtime is unavailable, or when the mtime
+    /// lies in the future — deleting is skipped in all uncertain cases.
+    async fn is_older_than(path: &Path, min_age: std::time::Duration) -> bool {
+        tokio::fs::metadata(path)
+            .await
+            .and_then(|m| m.modified())
+            .ok()
+            .and_then(|mtime| mtime.elapsed().ok())
+            .map(|age| age >= min_age)
+            .unwrap_or(false)
     }
 
     /// Fsync the parent directory of `target_path` (async) so that a
@@ -312,6 +781,222 @@ pub mod async_io {
         #[cfg(not(unix))]
         let _ = target_path;
         Ok(())
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        use crate::atomic_io::TMP_OPEN_ATTEMPTS;
+        use std::fs;
+        use std::time::Duration;
+        use tempfile::TempDir;
+
+        fn leftover_tmp_files(dir: &Path) -> Vec<String> {
+            fs::read_dir(dir)
+                .unwrap()
+                .flatten()
+                .filter_map(|e| e.file_name().into_string().ok())
+                .filter(|name| name.contains(".tmp."))
+                .collect()
+        }
+
+        #[tokio::test]
+        async fn test_async_write_atomic_creates_and_replaces() {
+            let dir = TempDir::new().unwrap();
+            let target = dir.path().join("sub").join("config.toml");
+
+            write_atomic(&target, b"one", &AtomicWriteConfig::default())
+                .await
+                .unwrap();
+            write_atomic(&target, b"two", &AtomicWriteConfig::default())
+                .await
+                .unwrap();
+
+            assert_eq!(fs::read_to_string(&target).unwrap(), "two");
+            assert!(leftover_tmp_files(target.parent().unwrap()).is_empty());
+        }
+
+        #[tokio::test]
+        async fn test_async_write_atomic_failed_rename_removes_temp_file() {
+            let dir = TempDir::new().unwrap();
+            // A non-empty directory cannot be replaced by a file, so the rename
+            // fails after the temporary file has been written.
+            let target = dir.path().join("occupied");
+            fs::create_dir(&target).unwrap();
+            fs::write(target.join("child"), "x").unwrap();
+            let config = AtomicWriteConfig {
+                retry_count: 1,
+                cleanup_tmp_files: true,
+            };
+
+            let result = write_atomic(&target, b"data", &config).await;
+
+            match result {
+                Err(StoreError::IoError { operation, .. }) => {
+                    assert_eq!(operation, IoOperationKind::Rename)
+                }
+                other => panic!("expected IoError(Rename), got {:?}", other),
+            }
+            assert!(leftover_tmp_files(dir.path()).is_empty());
+        }
+
+        #[tokio::test]
+        async fn test_async_create_temp_file_takes_the_next_path_when_one_is_taken() {
+            let dir = TempDir::new().unwrap();
+            let taken = dir.path().join(".config.toml.tmp.taken");
+            let free = dir.path().join(".config.toml.tmp.free");
+            fs::write(&taken, "someone else's file").unwrap();
+            let mut paths = vec![free.clone(), taken.clone()];
+
+            let (file, path) = create_temp_file(None, || Ok(paths.pop().unwrap()))
+                .await
+                .unwrap();
+            drop(file);
+
+            assert_eq!(path, free);
+            assert_eq!(
+                fs::read_to_string(&taken).unwrap(),
+                "someone else's file",
+                "an existing path must never be opened"
+            );
+        }
+
+        #[tokio::test]
+        async fn test_async_create_temp_file_gives_up_after_the_attempt_limit() {
+            let dir = TempDir::new().unwrap();
+            let taken = dir.path().join(".config.toml.tmp.taken");
+            fs::write(&taken, "x").unwrap();
+            let mut calls = 0;
+
+            let result = create_temp_file(None, || {
+                calls += 1;
+                Ok(taken.clone())
+            })
+            .await;
+
+            assert_eq!(calls, TMP_OPEN_ATTEMPTS);
+            match result {
+                Err(StoreError::IoError {
+                    operation, context, ..
+                }) => {
+                    assert_eq!(operation, IoOperationKind::Create);
+                    assert_eq!(context.as_deref(), Some("temporary file"));
+                }
+                other => panic!("expected IoError(Create), got {:?}", other.map(|_| ())),
+            }
+        }
+
+        #[tokio::test]
+        async fn test_async_create_temp_file_returns_the_error_of_next_path() {
+            let result = create_temp_file(None, || Err(StoreError::HomeDirNotFound)).await;
+
+            assert!(matches!(result, Err(StoreError::HomeDirNotFound)));
+        }
+
+        #[tokio::test]
+        async fn test_async_is_older_than() {
+            let dir = TempDir::new().unwrap();
+            let file = dir.path().join("f");
+            fs::write(&file, "x").unwrap();
+
+            assert!(is_older_than(&file, Duration::ZERO).await);
+            assert!(!is_older_than(&file, Duration::from_secs(3600)).await);
+            assert!(!is_older_than(&dir.path().join("missing"), Duration::ZERO).await);
+        }
+
+        #[cfg(unix)]
+        mod unix_mode {
+            use super::*;
+            use std::os::unix::fs::{MetadataExt, PermissionsExt};
+
+            fn mode_of(path: &Path) -> u32 {
+                fs::metadata(path).unwrap().mode() & 0o7777
+            }
+
+            fn file_with_mode(path: &Path, content: &str, mode: u32) {
+                fs::write(path, content).unwrap();
+                fs::set_permissions(path, fs::Permissions::from_mode(mode)).unwrap();
+            }
+
+            #[tokio::test]
+            async fn test_async_write_atomic_keeps_mode_0600_and_0644() {
+                for mode in [0o600, 0o644] {
+                    let dir = TempDir::new().unwrap();
+                    let target = dir.path().join("config.toml");
+                    file_with_mode(&target, "old", mode);
+
+                    write_atomic(&target, b"new", &AtomicWriteConfig::default())
+                        .await
+                        .unwrap();
+
+                    assert_eq!(fs::read_to_string(&target).unwrap(), "new");
+                    assert_eq!(mode_of(&target), mode);
+                }
+            }
+
+            #[tokio::test]
+            async fn test_async_write_atomic_does_not_carry_over_special_bits() {
+                let dir = TempDir::new().unwrap();
+                let target = dir.path().join("special.toml");
+                file_with_mode(&target, "old", 0o4644);
+
+                write_atomic(&target, b"new", &AtomicWriteConfig::default())
+                    .await
+                    .unwrap();
+
+                assert_eq!(mode_of(&target), 0o644);
+            }
+
+            #[tokio::test]
+            async fn test_async_write_atomic_new_file_gets_the_default_mode() {
+                let dir = TempDir::new().unwrap();
+                // A file created the ordinary way shows what the default mode is here.
+                let reference = dir.path().join("reference");
+                fs::File::create(&reference).unwrap();
+                let target = dir.path().join("fresh.toml");
+
+                write_atomic(&target, b"new", &AtomicWriteConfig::default())
+                    .await
+                    .unwrap();
+
+                assert_eq!(mode_of(&target), mode_of(&reference));
+            }
+
+            #[tokio::test]
+            async fn test_async_write_atomic_replaces_a_symlink_loop() {
+                let dir = TempDir::new().unwrap();
+                let a = dir.path().join("a.toml");
+                let b = dir.path().join("b.toml");
+                std::os::unix::fs::symlink(&b, &a).unwrap();
+                std::os::unix::fs::symlink(&a, &b).unwrap();
+
+                write_atomic(&a, b"new", &AtomicWriteConfig::default())
+                    .await
+                    .unwrap();
+
+                let metadata = fs::symlink_metadata(&a).unwrap();
+                assert!(!metadata.file_type().is_symlink(), "link is replaced");
+                assert_eq!(fs::read_to_string(&a).unwrap(), "new");
+            }
+
+            #[tokio::test]
+            async fn test_async_write_atomic_reports_metadata_errors_other_than_not_found() {
+                let dir = TempDir::new().unwrap();
+                let file = dir.path().join("plain-file");
+                fs::write(&file, "x").unwrap();
+                // A file used as a directory: metadata fails with something other than NotFound.
+                let target = file.join("child.toml");
+
+                let result = write_atomic(&target, b"new", &AtomicWriteConfig::default()).await;
+
+                match result {
+                    Err(StoreError::IoError { operation, .. }) => {
+                        assert_eq!(operation, IoOperationKind::Read)
+                    }
+                    other => panic!("expected IoError(Read), got {:?}", other),
+                }
+            }
+        }
     }
 }
 
@@ -430,5 +1115,356 @@ mod tests {
         let target = dir.path().join("config.toml");
         // No .tmp files — should not error.
         cleanup_temp_files(&target).unwrap();
+    }
+
+    // ------------------------------------------------------------------
+    // write_atomic
+    // ------------------------------------------------------------------
+
+    /// Names of the leftover temporary files next to `target`.
+    fn leftover_tmp_files(dir: &Path) -> Vec<String> {
+        fs::read_dir(dir)
+            .unwrap()
+            .flatten()
+            .filter_map(|e| e.file_name().into_string().ok())
+            .filter(|name| name.contains(".tmp."))
+            .collect()
+    }
+
+    #[test]
+    fn test_write_atomic_creates_new_file() {
+        let dir = TempDir::new().unwrap();
+        let target = dir.path().join("new.toml");
+
+        write_atomic(&target, b"hello", &AtomicWriteConfig::default()).unwrap();
+
+        assert_eq!(fs::read_to_string(&target).unwrap(), "hello");
+        assert!(leftover_tmp_files(dir.path()).is_empty());
+    }
+
+    #[test]
+    fn test_write_atomic_replaces_existing_content() {
+        let dir = TempDir::new().unwrap();
+        let target = dir.path().join("config.toml");
+        fs::write(&target, "old content that is longer").unwrap();
+
+        write_atomic(&target, b"new", &AtomicWriteConfig::default()).unwrap();
+
+        assert_eq!(fs::read_to_string(&target).unwrap(), "new");
+        assert!(leftover_tmp_files(dir.path()).is_empty());
+    }
+
+    #[test]
+    fn test_write_atomic_creates_parent_directory() {
+        let dir = TempDir::new().unwrap();
+        let target = dir.path().join("a").join("b").join("config.toml");
+
+        write_atomic(&target, b"x", &AtomicWriteConfig::default()).unwrap();
+
+        assert_eq!(fs::read_to_string(&target).unwrap(), "x");
+    }
+
+    #[test]
+    fn test_write_atomic_failed_rename_removes_temp_file() {
+        let dir = TempDir::new().unwrap();
+        // A non-empty directory cannot be replaced by a file, so the rename fails
+        // after the temporary file has been written.
+        let target = dir.path().join("occupied");
+        fs::create_dir(&target).unwrap();
+        fs::write(target.join("child"), "x").unwrap();
+        let config = AtomicWriteConfig {
+            retry_count: 1,
+            cleanup_tmp_files: true,
+        };
+
+        let result = write_atomic(&target, b"data", &config);
+
+        match result {
+            Err(StoreError::IoError { operation, .. }) => {
+                assert_eq!(operation, IoOperationKind::Rename)
+            }
+            other => panic!("expected IoError(Rename), got {:?}", other),
+        }
+        assert!(
+            leftover_tmp_files(dir.path()).is_empty(),
+            "the temporary file must not be left behind"
+        );
+    }
+
+    #[test]
+    fn test_create_temp_file_takes_the_next_path_when_one_is_taken() {
+        let dir = TempDir::new().unwrap();
+        let taken = dir.path().join(".config.toml.tmp.taken");
+        let free = dir.path().join(".config.toml.tmp.free");
+        fs::write(&taken, "someone else's file").unwrap();
+        let mut paths = vec![free.clone(), taken.clone()];
+
+        let (file, path) = create_temp_file(None, || Ok(paths.pop().unwrap())).unwrap();
+        drop(file);
+
+        assert_eq!(path, free);
+        assert!(free.exists());
+        assert_eq!(
+            fs::read_to_string(&taken).unwrap(),
+            "someone else's file",
+            "an existing path must never be opened"
+        );
+    }
+
+    #[test]
+    fn test_create_temp_file_gives_up_after_the_attempt_limit() {
+        let dir = TempDir::new().unwrap();
+        let taken = dir.path().join(".config.toml.tmp.taken");
+        fs::write(&taken, "x").unwrap();
+        let mut calls = 0;
+
+        let result = create_temp_file(None, || {
+            calls += 1;
+            Ok(taken.clone())
+        });
+
+        assert_eq!(calls, TMP_OPEN_ATTEMPTS);
+        match result {
+            Err(StoreError::IoError {
+                operation, context, ..
+            }) => {
+                assert_eq!(operation, IoOperationKind::Create);
+                assert_eq!(context.as_deref(), Some("temporary file"));
+            }
+            other => panic!("expected IoError(Create), got {:?}", other.map(|_| ())),
+        }
+    }
+
+    #[test]
+    fn test_create_temp_file_returns_the_error_of_next_path() {
+        let result = create_temp_file(None, || Err(StoreError::HomeDirNotFound));
+
+        assert!(matches!(result, Err(StoreError::HomeDirNotFound)));
+    }
+
+    #[test]
+    fn test_with_cleanup_failure_adds_to_the_context_of_an_io_error() {
+        let err = StoreError::IoError {
+            operation: IoOperationKind::Write,
+            path: "/dir/.f.tmp.1-0".to_string(),
+            context: Some("temporary file".to_string()),
+            error: "disk full".to_string(),
+        };
+        let cleanup = std::io::Error::new(std::io::ErrorKind::PermissionDenied, "denied");
+
+        let result = with_cleanup_failure(err, Path::new("/dir/.f.tmp.1-0"), cleanup);
+
+        match result {
+            StoreError::IoError {
+                operation,
+                path,
+                context,
+                error,
+            } => {
+                assert_eq!(operation, IoOperationKind::Write);
+                assert_eq!(path, "/dir/.f.tmp.1-0");
+                assert_eq!(error, "disk full");
+                assert_eq!(
+                    context.as_deref(),
+                    Some("temporary file; cleanup of '/dir/.f.tmp.1-0' also failed: denied")
+                );
+            }
+            other => panic!("expected IoError, got {:?}", other),
+        }
+    }
+
+    #[test]
+    fn test_with_cleanup_failure_without_context() {
+        let err = StoreError::IoError {
+            operation: IoOperationKind::Sync,
+            path: "/dir/.f.tmp.1-0".to_string(),
+            context: None,
+            error: "io".to_string(),
+        };
+        let cleanup = std::io::Error::other("denied");
+
+        let result = with_cleanup_failure(err, Path::new("/dir/.f.tmp.1-0"), cleanup);
+
+        match result {
+            StoreError::IoError { context, .. } => {
+                assert_eq!(
+                    context.as_deref(),
+                    Some("cleanup of '/dir/.f.tmp.1-0' also failed: denied")
+                );
+            }
+            other => panic!("expected IoError, got {:?}", other),
+        }
+    }
+
+    #[test]
+    fn test_with_cleanup_failure_keeps_both_reasons_for_other_variants() {
+        let cleanup = std::io::Error::other("denied");
+
+        let result = with_cleanup_failure(
+            StoreError::HomeDirNotFound,
+            Path::new("/dir/.f.tmp.1-0"),
+            cleanup,
+        );
+
+        match result {
+            StoreError::IoError {
+                operation,
+                path,
+                context,
+                error,
+            } => {
+                assert_eq!(operation, IoOperationKind::Delete);
+                assert_eq!(path, "/dir/.f.tmp.1-0");
+                assert_eq!(error, "denied");
+                let context = context.expect("context");
+                assert!(context.contains("temporary file, after:"), "{}", context);
+                assert!(
+                    context.contains("Cannot determine home directory"),
+                    "{}",
+                    context
+                );
+            }
+            other => panic!("expected IoError, got {:?}", other),
+        }
+    }
+
+    #[cfg(unix)]
+    mod unix_mode {
+        use super::*;
+        use std::os::unix::fs::{symlink, MetadataExt, PermissionsExt};
+
+        fn mode_of(path: &Path) -> u32 {
+            fs::metadata(path).unwrap().mode() & 0o7777
+        }
+
+        /// Create a file whose mode is exactly `mode`, whatever the umask is.
+        fn file_with_mode(path: &Path, content: &str, mode: u32) {
+            fs::write(path, content).unwrap();
+            fs::set_permissions(path, fs::Permissions::from_mode(mode)).unwrap();
+        }
+
+        #[test]
+        fn test_write_atomic_keeps_mode_0600() {
+            let dir = TempDir::new().unwrap();
+            let target = dir.path().join("secret.toml");
+            file_with_mode(&target, "old", 0o600);
+
+            write_atomic(&target, b"new", &AtomicWriteConfig::default()).unwrap();
+
+            assert_eq!(fs::read_to_string(&target).unwrap(), "new");
+            assert_eq!(mode_of(&target), 0o600);
+        }
+
+        #[test]
+        fn test_write_atomic_keeps_mode_0644() {
+            let dir = TempDir::new().unwrap();
+            let target = dir.path().join("public.toml");
+            file_with_mode(&target, "old", 0o644);
+
+            write_atomic(&target, b"new", &AtomicWriteConfig::default()).unwrap();
+
+            assert_eq!(mode_of(&target), 0o644);
+        }
+
+        #[test]
+        fn test_write_atomic_keeps_read_only_mode() {
+            let dir = TempDir::new().unwrap();
+            let target = dir.path().join("readonly.toml");
+            file_with_mode(&target, "old", 0o400);
+
+            write_atomic(&target, b"new", &AtomicWriteConfig::default()).unwrap();
+
+            assert_eq!(fs::read_to_string(&target).unwrap(), "new");
+            assert_eq!(mode_of(&target), 0o400);
+        }
+
+        #[test]
+        fn test_write_atomic_does_not_carry_over_special_bits() {
+            let dir = TempDir::new().unwrap();
+            let target = dir.path().join("special.toml");
+            file_with_mode(&target, "old", 0o4644);
+
+            write_atomic(&target, b"new", &AtomicWriteConfig::default()).unwrap();
+
+            assert_eq!(mode_of(&target), 0o644);
+        }
+
+        #[test]
+        fn test_write_atomic_new_file_gets_the_default_mode() {
+            let dir = TempDir::new().unwrap();
+            // A file created the ordinary way shows what the default mode is here.
+            let reference = dir.path().join("reference");
+            fs::File::create(&reference).unwrap();
+            let target = dir.path().join("fresh.toml");
+
+            write_atomic(&target, b"new", &AtomicWriteConfig::default()).unwrap();
+
+            assert_eq!(mode_of(&target), mode_of(&reference));
+        }
+
+        #[test]
+        fn test_write_atomic_through_symlink_replaces_the_link_with_a_file_of_the_target_mode() {
+            let dir = TempDir::new().unwrap();
+            let real = dir.path().join("real.toml");
+            file_with_mode(&real, "old", 0o600);
+            let link = dir.path().join("link.toml");
+            symlink(&real, &link).unwrap();
+
+            write_atomic(&link, b"new", &AtomicWriteConfig::default()).unwrap();
+
+            let metadata = fs::symlink_metadata(&link).unwrap();
+            assert!(!metadata.file_type().is_symlink(), "link is replaced");
+            assert_eq!(fs::read_to_string(&link).unwrap(), "new");
+            assert_eq!(mode_of(&link), 0o600);
+            assert_eq!(fs::read_to_string(&real).unwrap(), "old");
+        }
+
+        #[test]
+        fn test_write_atomic_replaces_a_symlink_loop() {
+            let dir = TempDir::new().unwrap();
+            let a = dir.path().join("a.toml");
+            let b = dir.path().join("b.toml");
+            symlink(&b, &a).unwrap();
+            symlink(&a, &b).unwrap();
+
+            write_atomic(&a, b"new", &AtomicWriteConfig::default()).unwrap();
+
+            let metadata = fs::symlink_metadata(&a).unwrap();
+            assert!(!metadata.file_type().is_symlink(), "link is replaced");
+            assert_eq!(fs::read_to_string(&a).unwrap(), "new");
+        }
+
+        #[test]
+        fn test_write_atomic_reports_metadata_errors_other_than_not_found() {
+            let dir = TempDir::new().unwrap();
+            let file = dir.path().join("plain-file");
+            fs::write(&file, "x").unwrap();
+            // A file used as a directory: metadata fails with something other than NotFound.
+            let target = file.join("child.toml");
+
+            let result = write_atomic(&target, b"new", &AtomicWriteConfig::default());
+
+            match result {
+                Err(StoreError::IoError {
+                    operation, context, ..
+                }) => {
+                    assert_eq!(operation, IoOperationKind::Read);
+                    assert_eq!(context.as_deref(), Some("existing file metadata"));
+                }
+                other => panic!("expected IoError(Read), got {:?}", other),
+            }
+        }
+
+        #[test]
+        fn test_create_temp_file_applies_the_mode() {
+            let dir = TempDir::new().unwrap();
+            let path = dir.path().join(".config.toml.tmp.mode");
+
+            let (file, _) = create_temp_file(Some(0o640), || Ok(path.clone())).unwrap();
+            drop(file);
+
+            // The umask can only remove bits at creation, never add any.
+            assert_eq!(mode_of(&path) & !0o640, 0);
+        }
     }
 }
